@@ -3,10 +3,12 @@ package com.love.soulmate.soul
 import com.love.soulmate.core.Env
 import com.love.soulmate.core.Screen
 import com.love.soulmate.core.Shell
+import com.love.soulmate.core.StopSignal
 import com.love.soulmate.core.Ui
 import com.love.soulmate.core.UiNode
 import com.love.soulmate.core.Vision
 import com.love.soulmate.platform.ChatDetail
+import com.love.soulmate.platform.ChatPlatform
 import com.love.soulmate.platform.ChatRow
 import com.love.soulmate.platform.Msg
 import com.love.soulmate.platform.Profile
@@ -24,7 +26,7 @@ import com.love.soulmate.platform.SendResult
  *   2) 必须用坐标时，用相对比例（Screen.px/py），不写绝对像素
  *   3) 判断左右、判断上下边界，都按屏幕尺寸算
  */
-object SoulBot {
+object SoulBot : ChatPlatform {
 
     const val PKG = "cn.soulapp.android"
     const val MAIN_ACT = "$PKG/cn.soulapp.android.component.startup.main.MainActivity"
@@ -92,23 +94,84 @@ object SoulBot {
     /** 内部用：要停就抛异常，一次跳出多层 */
     fun throwIfStop() {
         if (stopCheck?.invoke() == true) {
-            throw com.love.soulmate.engine.Orchestrator.StopSignal()
+            throw StopSignal()
         }
     }
 
     /**
-     * 系统标签过滤。
+     * 系统标签过滤（按行内 tv_from 标签的文字）。
      *
-     * 踩坑：会话名显示「我」，但右边有个「奇遇铃」标签 ——
-     * 这不是真人会话，是 目标应用 自动生成的。如果不过滤，
-     * 它会占据列表首位，把所有人的位置往下推，导致 openByName 点偏。
+     * ★ 2026-11-27 改：去掉了「奇遇铃」。
+     *
+     * 11-23 加它是为了滤掉一行假会话：名字叫「我」、标签是「奇遇铃」。
+     * 但 11-24 上了奇遇铃功能之后，**通过奇遇铃认识的真人，行上也带同一个标签**，
+     * 于是她们在回复流程里全部隐形 —— 搭完话就再也不处理
+     * （实测「Butterfly」：发送记录里有，聊天记录/档案都是空的）。
+     * 假会话改用名字精确判断（见 SKIP_EXACT）。
+     *
+     * 2026-11-27 补「虚拟AI好友」：Soul 的 AI 号。实测「小野猫」带着这个标签，
+     * 照样被当成真人打开、读资料、占时间。
      */
     private val SKIP_TAG = listOf(
-        "奇遇铃", "新注册", "互动消息", "限时特权", "活动", "系统通知", "官方"
+        "新注册", "互动消息", "限时特权", "活动", "系统通知", "官方",
+        "虚拟AI好友", "AI好友"
     )
+
+    /**
+     * 名字**完全等于**这些的行不处理（用等号，不用前缀 ——
+     * 「我滴小乖乖」这类真人的名字也以「我」开头）。
+     */
+    private val SKIP_EXACT = listOf("我")
 
     @Volatile
     var user: Int = 0
+
+    // ---------- ChatPlatform 接口（纯包装，行为完全不变）----------
+    //
+    // 只做转调：Soul 的回复逻辑（processSpaceCore 那 400 行特殊处理）一行没动，
+    // 接口只是给「通用回复循环」一个统一入口。
+
+    override val pkg: String get() = PKG
+
+    /**
+     * 进到消息列表。
+     *
+     * ★ 注意和 [ensureChatListNodes] 的区别：那个返回节点列表（内部排查用），
+     *   这个按接口约定只返回失败原因。名字必须分开 —— Kotlin 不允许
+     *   同名但返回类型不同的重载。
+     */
+    override fun ensureChatList(): String? =
+        if (ensureChatListNodes().isEmpty()) "读不到 Soul 消息列表" else null
+
+    override fun collectChats(): List<ChatRow> = collectAllChats()
+
+    override fun openChat(name: String): Boolean = openByName(name)
+
+    override fun readChat(): ChatDetail = readChat(transcribe = false)
+
+    /**
+     * ★ 必须显式转调（2026-11-27）。
+     *
+     * 接口里有个空的默认实现 `settleChatPage()`；一旦 SoulBot 实现了接口，
+     * Orchestrator 里原来无参的 `SoulBot.settleChatPage()` 会**优先命中那个空实现**
+     * （实测反编译确认过），于是「进对话页先静置 2 秒再读」被悄悄跳过 ——
+     * 语音转写会点到动画中间态的空白处。
+     * 所以这里显式转调到原来的两参版本，参数就是它原本的默认值，行为零变化。
+     */
+    override fun settleChatPage() = settleChatPage(2000L, 6000L)
+
+    /**
+     * 退回消息列表。
+     *
+     * Soul 原本没有这个函数 —— 各处都是手写 `gotoMain(); tapChatTab(); Thread.sleep(1500)`。
+     * 这里就是那三句，最后用「能读到列表行」确认真的回去了。
+     */
+    override fun backToChatList(): Boolean {
+        if (!gotoMain()) return false
+        tapChatTab()
+        Thread.sleep(1500)
+        return readList().isNotEmpty()
+    }
 
     // SendResult 已移到 com.love.soulmate.platform.Models.kt
     // 本文件顶部已 import，用法不变。
@@ -149,9 +212,20 @@ object SoulBot {
      *
      * @return 是否关掉了
      */
-    fun killGiftWall(): Boolean {
+    fun killGiftWall(): Boolean = killGiftWallNodes(Ui.snap())
+
+    /**
+     * 同 [killGiftWall]，但吃一份**已经 dump 好**的树。
+     *
+     * ★ 2026-11-29 拆出来的原因：`gotoMain()` 里紧接着要判「奖励广告弹层」，
+     *   而 `killGiftWall()` 自己做的那一次 `Ui.snap()` 正好可以借给那个判断用。
+     *   gotoMain 每轮被调 40+ 次，多一次 dump 就是每轮多十几秒 ——
+     *   把同一份树复用给两个判据，热路径上的 dump 次数**与改动前完全一致**。
+     *
+     * 行为与 [killGiftWall] 逐行相同（含点完 sleep 2000），只是数据来源换成入参。
+     */
+    fun killGiftWallNodes(nodes: List<UiNode>): Boolean {
         return try {
-            val nodes = Ui.snap()
             if (nodes.isEmpty()) return false
 
             val isGiftWall = nodes.any { it.rid == "tv_btn_gift_send" } ||
@@ -162,12 +236,27 @@ object SoulBot {
             val close = nodes.firstOrNull { it.rid == "tv_btn_close" }
                 ?: nodes.firstOrNull { it.text.contains("狠心错过") }
             if (close != null) {
-                Ui.tap(close.cx, close.cy)
+                // ★★★ 关键修复（2026-11-26，卡了整天的 bug）★★★
+                //
+                // 「狠心错过」节点的 bounds 是 (1064,1200)-(1220,1272)，
+                // 中心点是 (1142,1236)。
+                //
+                // 但屏幕右边缘 x>=1076 处**盖着悬浮窗**：
+                //   · 系统「无障碍功能菜单」 x=1076-1220, y=1224-1493
+                //   · RustDesk 输入法           x=1076-1220, y=1350-1493
+                //
+                // 系统把点击派发给最上层窗口 → 点到的是悬浮窗，不是按钮。
+                // 表现：点了「狠心错过」毫无反应，送花墙一直在，
+                //       每轮都判定「进不去对话」，最后整轮同城被放弃。
+                //
+                // 修法：点节点的**左边缘**（x1+5），那里不在悬浮窗范围内。
+                Ui.tap(close.x1 + 5, close.cy)
                 // 多等一会儿：它关的不只是弹窗，还会切页面
                 Thread.sleep(2000)
                 android.util.Log.i(
                     "SoulMate",
-                    "SoulBot: 关掉送花墙，当前 ${Ui.currentActivity()}"
+                    "SoulBot: 关掉送花墙（点左边缘 ${close.x1 + 5},${close.cy}），" +
+                            "当前 ${Ui.currentActivity()}"
                 )
                 return true
             }
@@ -206,6 +295,8 @@ object SoulBot {
                 // 点完还不在主界面，说明下面还有对话页，继续走后面步骤
             }
 
+            // 发帖页：先安全退出；里面有你没发完的草稿时不动它，直接失败
+            if (!exitPublishPageIfAny()) return false
             // ③ 按一次返回
             Ui.back()
             Thread.sleep(1000)
@@ -238,6 +329,87 @@ object SoulBot {
         return Ui.currentActivity() == MAIN
     }
 
+    /**
+     * 把聊天列表按「最后聊天时间」排序（用户要求 2026-11-27：快速识别谁要回）。
+     *
+     * ── 为什么 ──
+     * 列表默认按匹配时间排，最近有来往的会话可能散在列表各处：
+     * 判断谁要回只能滚完整张列表（约 36 秒），找人也要往下翻几屏。
+     * 按「最后聊天时间」排序后，最近活跃的聚在顶部：
+     *   · 一屏就能看出谁刚说话
+     *   · openByName 从顶部开始找，候选命中更快
+     *
+     * ── 怎么做 ──
+     * 点列表标题栏的排序图标（iv_sort_conversation_entrance）→
+     * 菜单里选「最后聊天时间」。任何一步失败都静默放弃（不影响主流程，
+     * 只是退回默认顺序）。
+     *
+     * @return 是否排序成功
+     */
+    fun sortChatListByLastChatTime(): Boolean {
+        return try {
+            if (Ui.currentActivity() != MAIN) return false
+            val nodes = Ui.snap()
+            if (nodes.none { it.rid == "name" }) return false    // 不在聊天列表
+            val btn = nodes.firstOrNull { it.rid == "iv_sort_conversation_entrance" }
+                ?: return false
+            Ui.tap(btn.cx, btn.cy)
+            Thread.sleep(1500)
+            val opt = Ui.snap().firstOrNull { it.text.trim() == "最后聊天时间" }
+                ?: return false
+            Ui.tap(opt.cx, opt.cy)
+            Thread.sleep(2000)
+            android.util.Log.i("SoulMate", "聊天列表已按「最后聊天时间」排序")
+            true
+        } catch (t: Throwable) {
+            android.util.Log.w("SoulMate", "排序失败（不影响流程）: ${t.message}")
+            false
+        }
+    }
+    /**
+     * 如果当前停在「发帖页」，安全退出去。
+     *
+     * ── 为什么需要（2026-11-27）──
+     * 同城私聊点「私聊」时坐标偏了，点到了帖子里的话题标签，
+     * 目标应用 直接打开了发帖页（预填话题）。流程不认识这个页面：
+     * 按返回只会弹出「保存草稿 / 不保存」，gotoMain 一路升级到重启 目标应用，
+     * 而且这一页右上角就是「发布」。实测当晚整段同城私聊 0/3 就是它造成的。
+     *
+     * ── 怎么判断能不能替用户关 ──
+     * 内容框是空的、或只有一个自动带入的话题（# 开头且很短）→ 关掉（不保存）。
+     * 内容框里有别的字 → 当成用户没发完的草稿，**不动**，返回 false 让上层报警。
+     *
+     * @return true = 本来就不在发帖页，或已经安全退出；false = 在发帖页但不敢动
+     */
+    fun exitPublishPageIfAny(): Boolean {
+        val ns = Ui.snap()
+        if (ns.none { it.rid == "c_cb_publish_btn" }) return true
+        val content = ns.firstOrNull { it.rid == "textContent" }?.text?.trim() ?: ""
+        val onlyTopic = content.isBlank() || (content.startsWith("#") && content.length <= 12)
+        if (!onlyTopic) {
+            android.util.Log.w(
+                "SoulMate",
+                "停在发帖页，内容框里有 ${content.length} 字的内容，不替用户关闭"
+            )
+            return false
+        }
+        android.util.Log.w("SoulMate", "停在发帖页（只有预填话题），退出去")
+        ns.firstOrNull { it.rid == "ivBack" }?.let { Ui.tap(it.cx, it.cy) }
+        Thread.sleep(1500)
+        repeat(2) {
+            val after = Ui.snap()
+            if (after.none { it.rid == "c_cb_publish_btn" }) return true
+            val noSave = after.firstOrNull { it.text.trim() == "不保存" }
+            if (noSave != null) {
+                Ui.tap(noSave.cx, noSave.cy)
+                Thread.sleep(2000)
+            } else {
+                Ui.back()
+                Thread.sleep(1500)
+            }
+        }
+        return Ui.snap().none { it.rid == "c_cb_publish_btn" }
+    }
     fun gotoMain(): Boolean {
         var guard = 0
         while (!Ui.isForeground(PKG) && guard++ < 3) {
@@ -257,12 +429,43 @@ object SoulBot {
         // 所以：点完先判是不是已经到主界面了。
         // 【绝对不要】点完再按返回 —— 那会把刚回到的主界面又退回去，
         //   然后对话页再弹花墙，形成「退 7 次还在这」的死循环（实测过）。
-        if (killGiftWall()) {
+        //
+        // ★★ 2026-11-29 改动：复用这一份 dump 判「奖励广告弹层」★★
+        //
+        // 根因：Soul 被 am start 拉回前台时会弹一个**全屏奖励广告层**
+        //   （独立 APPLICATION 窗口 + DIM_BEHIND）。它一亮起来，主界面窗口就被
+        //   标成不可见 → u2 dump 里**只剩弹层那 20 个节点**，meTextView 缺席。
+        //   而 gotoMain 原来在下面「currentActivity()==MAIN → return true」就收工，
+        //   所以整条链路里**没有任何一步**会去关它 → 账号一个都切不动。
+        //
+        // 为什么放在这里：位置在「提前 return」之前，所有走 gotoMain 的路径一次受益；
+        //   并且 killGiftWall 自己那次 Ui.snap() 正好复用给弹层判断 ——
+        //   热路径（没弹层）上**只多几次 rid 比较，不 sleep、不点击、不额外 dump**。
+        //   判据命中才真的去关；关掉之后下面那些「是不是主界面」的判断照旧。
+        val ns0 = Ui.snap()
+        var giftHandled = false
+        if (killGiftWallNodes(ns0)) {
+            giftHandled = true
             if (Ui.currentActivity() == MAIN) return true
         }
+        // 奖励广告弹层：判据没命中就不做任何动作（不点、不 sleep、不额外 dump）
+        //   · 送花墙刚点过 → 树已经变了，重 dump 一次再判（少见路径，且刚刚已 sleep 2000）
+        //   · 没点送花墙 → 直接用 ns0，热路径上零额外开销
+        var adStuck = false
+        val nsAd = if (giftHandled) Ui.snap() else ns0
+        if (isRewardAdNodes(nsAd)) {
+            if (Account.dismissRewardAdNodes(nsAd)) {
+                if (Ui.currentActivity() == MAIN) return true
+            } else {
+                // 关不掉：**不要**在这里提前 return，让下面的按返回 / am start / 重启再试一次
+                adStuck = true
+            }
+        }
 
-        if (Ui.currentActivity() == MAIN) return true
+        if (!adStuck && Ui.currentActivity() == MAIN) return true
 
+        // ★ 发帖页（2026-11-27）：按返回只会弹「保存草稿」，这里先安全退出去
+        if (!exitPublishPageIfAny()) return false
         // 常规手段：按一次返回（每次按完都检查花墙和主界面）
         repeat(3) {
             Ui.back()
@@ -296,7 +499,7 @@ object SoulBot {
      * ```
      * 每行容器：rid=list_itease_layout (y 471-624)
      *   头像    rid=avatar
-     *   昵称    rid=name          y=504-543   text='媛小美'
+     *   昵称    rid=name          y=504-543   text='某昵称'
      *   来源标   rid=tv_from       y=510-536   text='新注册' / '广场' / '匹配'
      *   时间    rid=time          y=507-539   text='18:55'
      *   预览    rid=message       y=551-588   text='那你努力吧'
@@ -434,8 +637,9 @@ object SoulBot {
             ChatRow(n.text, pv, tm, unread, tag, hearted)
         }.filter { row ->
             val byName = SKIP_PREFIX.none { row.name.startsWith(it) }
+            val byExact = row.name.trim() !in SKIP_EXACT
             val byTag = SKIP_TAG.none { row.tag.contains(it) }
-            byName && byTag
+            byName && byExact && byTag
         }
     }
 
@@ -459,7 +663,7 @@ object SoulBot {
      */
     fun collectAllChats(maxScreens: Int = 30): List<ChatRow> {
         // 先用分级处理确保真的在聊天列表
-        if (ensureChatList().isEmpty()) return emptyList()
+        if (ensureChatListNodes().isEmpty()) return emptyList()
 
         val cx = Screen.width() / 2
 
@@ -529,8 +733,13 @@ object SoulBot {
      *
      * 处理顺序必须便宜到贵：先按需返回/关弹窗/切 tab，最后才考虑重启 u2。
      * （早期一遇到空列表就重启 u2，30 秒起步，纯属浪费。）
+     *
+     * ★ 2026-11-27 改名 `ensureChatList` → `ensureChatListNodes`：
+     *   SoulBot 实现了 [ChatPlatform]，接口里有个 `ensureChatList(): String?`，
+     *   和原来这个「返回节点列表」的同名（仅返回类型不同）不能共存，
+     *   所以把这个内部用的改名为 Nodes 后缀。调用点已一并改掉。
      */
-    fun ensureChatList(maxTry: Int = 6): List<UiNode> {
+    fun ensureChatListNodes(maxTry: Int = 6): List<UiNode> {
         for (i in 0 until maxTry) {
             val a = Ui.currentActivity()
             val ns = Ui.snap()
@@ -926,8 +1135,25 @@ object SoulBot {
         }
         Thread.sleep(600)
 
-        fun find(): UiNode? = Ui.snap().firstOrNull {
-            it.rid == "name" && it.text.isNotBlank() && it.text.contains(name.take(6))
+        /**
+         * 在当前屏里找这一行。★ 精确匹配优先（2026-11-27 修）。
+         *
+         * 原来是 `text.contains(name.take(6))` 取第一个命中 —— 会开错人。
+         * 实测：列表里同时有「桃桃」和「桃桃碎碎冰」，找「桃桃」时谁在上面就开谁，
+         * 结果同一个会话被记在两个人名下，真正的「桃桃」一次都没被打开过。
+         *
+         * 现在：
+         *   ① 名字完全一样 → 就是它
+         *   ② 没有完全一样的 → 才允许模糊找，且**必须只有一个**候选；
+         *      有多个（分不清谁是谁）就当没找到，不乱开。
+         *      模糊找只在「整个列表都没有精确同名」之后才做（见下面的 ③'）。
+         */
+        fun find(allowFuzzy: Boolean = false): UiNode? {
+            val nodes = Ui.snap().filter { it.rid == "name" && it.text.isNotBlank() }
+            nodes.firstOrNull { it.text.trim() == name.trim() }?.let { return it }
+            if (!allowFuzzy) return null
+            val fuzzy = nodes.filter { it.text.contains(name.take(6)) }
+            return if (fuzzy.size == 1) fuzzy[0] else null
         }
 
         fun tapIt(n: UiNode): Boolean {
@@ -945,23 +1171,40 @@ object SoulBot {
             return Ui.currentActivity() == CONV
         }
 
-        // ① 当前屏直接找
+        // ① 当前屏：只按精确名字找
         find()?.let { if (tapIt(it)) return true }
 
-        // ② 往下滚找（最多 6 屏）
+        // ② 往下滚找（最多 6 屏）：同样只认精确名字。
+        //    先不模糊找 —— 真正要找的那行可能在更下面，而这一屏只有一个「长得像」的，
+        //    一模糊就开错人（实测「桃桃」开成了「桃桃碎碎冰」）
         repeat(6) {
             Ui.swipe(Screen.width() / 2, Screen.py(0.82), Screen.width() / 2, Screen.py(0.27), 480)
             Thread.sleep(1300)
             find()?.let { if (tapIt(it)) return true }
         }
 
-        // ③ 滚回顶部再试（列表可能在滚动过程中刷新了）
+        // ③ 滚回顶部再试一次（列表可能在滚动过程中刷新了）
         repeat(9) {
             Ui.swipe(Screen.width() / 2, Screen.py(0.31), Screen.width() / 2, Screen.py(0.86), 250)
             Thread.sleep(200)
         }
         Thread.sleep(600)
         find()?.let { if (tapIt(it)) return true }
+
+        // ③' 整个列表都没有精确同名的 → 才允许模糊找一遍（名字可能被列表截断显示）。
+        //    先在顶部试一次，再往下滚着试；每个候选都必须唯一。
+        find(allowFuzzy = true)?.let { if (tapIt(it)) return true }
+        repeat(6) {
+            Ui.swipe(Screen.width() / 2, Screen.py(0.82), Screen.width() / 2, Screen.py(0.27), 480)
+            Thread.sleep(1300)
+            find(allowFuzzy = true)?.let { if (tapIt(it)) return true }
+        }
+        // ④ 视觉兜底看的是当前屏，先滚回顶部（最活跃的会话在上面）
+        repeat(9) {
+            Ui.swipe(Screen.width() / 2, Screen.py(0.31), Screen.width() / 2, Screen.py(0.86), 250)
+            Thread.sleep(200)
+        }
+        Thread.sleep(600)
 
         // ④ 视觉兜底：截图标注，让模型选
         return try {
@@ -1007,6 +1250,7 @@ object SoulBot {
         val raw = ArrayList<String>()
         var match = ""
         var ip = ""
+        var signature = ""
 
         for (n in nodes) {
             if (n.y1 < cardTop || n.y1 > cardBottom) continue
@@ -1018,6 +1262,14 @@ object SoulBot {
                 "pipeidu_new" -> { /* 「匹配度」标签，忽略 */ }
                 "planetTv_new" -> raw.add("星球:$t")
                 "tv_tag_text" -> raw.add("认证:$t")
+                // ★ 对方简介（2026-11-28）：对话页卡片上偶尔会显示签名，
+                //   有就用确定的 rid 读，绝不从「最靠上的短文本」去猜
+                //   （猜错过：把悬浮球文字当昵称、把「水象星座」当 IP）。
+                //   ★ 刻意**不认** `tv_me_sign`：那是「自己」页的昵称 rid
+                //     （见 Account.readCurrent），万一它出现在对话页上，
+                //     写进去的会是我自己的昵称 —— 比读到空值危险得多。
+                "tvLongSignature", "tv_signature" ->
+                    if (signature.isBlank() && t.length in 2..60) signature = t
                 "tv_title" -> {
                     // 「你们的共同点：上海」—— 这是唯一可信的属地来源
                     // ★ 但要校验：目标应用 也会显示「你们的共同点：水象星座」
@@ -1071,7 +1323,7 @@ object SoulBot {
             }
         }
 
-        return Profile(ip, raw.distinct(), match)
+        return Profile(ip, raw.distinct(), match, signature = signature)
     }
 
     /**
@@ -1537,9 +1789,16 @@ object SoulBot {
             ?.substringAfter("IP属地")?.trimStart(':', '：', ' ') ?: ""
         val match = raw.firstOrNull { it.contains("%") } ?: ""
 
+        // ★ 签名（2026-11-28）：这里读的是**她的主页**，签名有确定的 rid
+        //   （`tvLongSignature`，见 UserHome 的实测记录）。只在 rid 命中时取值，
+        //   不从 raw 里猜 —— raw 里混着星球名、注册天数、瞬间时间。
+        val signature = pn.firstOrNull {
+            it.rid == "tvLongSignature" && it.text.isNotBlank()
+        }?.text?.trim()?.take(60) ?: ""
+
         Ui.back()
         Thread.sleep(1500)
-        return Profile(ip, raw, match)
+        return Profile(ip, raw, match, signature = signature)
     }
 
     // ---------- 发送 ----------
@@ -1668,7 +1927,7 @@ object SoulBot {
         return Ui.snap().any { it.rid == "et_sendmessage" }
     }
 
-    fun send(text: String): SendResult {
+    override fun send(text: String): SendResult {
         // ★ 踩坑（2026-11-24，同城私聊批量 no_input 的根因）
         //
         // 实测时间线：
@@ -2057,10 +2316,20 @@ object SoulBot {
         // ① 找到目标行
         val nodes = Ui.snap()
         val itemRoots = nodes.filter { it.rid == "list_itease_layout" }
-        val target = nodes.firstOrNull {
+        val matches = nodes.filter {
             it.rid == "name" && it.text.trim() == name &&
                     it.y1 > Screen.py(0.08)
-        } ?: return false
+        }
+        // ★ 重名保护（2026-11-27）：列表里有两个同名的人时分不清谁是谁，不删。
+        //   删错人是不可逆的；宁可留着让人工处理。
+        if (matches.size > 1) {
+            android.util.Log.w(
+                "SoulMate",
+                "删除会话：「$name」在列表里有 ${matches.size} 个同名会话，分不清，不删"
+            )
+            return false
+        }
+        val target = matches.firstOrNull() ?: return false
 
         // 行容器（长按要点整行，点 name 有时不触发）
         val row = itemRoots.firstOrNull {
@@ -2153,7 +2422,8 @@ object SoulBot {
                 val close = nodes.firstOrNull { it.rid == "tv_btn_close" }
                     ?: nodes.firstOrNull { it.text.contains("狠心错过") }
                 if (close != null) {
-                    Ui.tap(close.cx, close.cy)
+                    // 同样点左边缘（右侧被系统悬浮窗盖住，见 killGiftWall 注释）
+                    Ui.tap(close.x1 + 5, close.cy)
                     closed.add("送花墙")
                     Thread.sleep(1500)
                     return@repeat

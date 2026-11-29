@@ -131,6 +131,12 @@ object Pusher {
         force: Boolean = false,
         kind: Kind = Kind.OTHER,
     ): Boolean {
+        // ★ 同时上传到错误服务器（2026-11-27）。
+        // 邀约不是错误，不上传；节流在 ErrorUploader 内部（同标题 10 分钟一次）。
+        // 放在函数最前面：就算微信推送没配置/被免打扰拦掉，服务器上也有记录。
+        if (kind != Kind.INVITE) {
+            com.love.soulmate.core.ErrorUploader.report(ctx, 2, title, body)
+        }
         val cfg = PushConfig.load(ctx)
         if (!cfg.enabled || cfg.spt.isBlank()) {
             android.util.Log.i("SoulMate", "Pusher: 未配置，跳过推送「$title」")

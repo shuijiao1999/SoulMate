@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -43,6 +44,19 @@ val Warn = Color(0xFFFBBF24)
 val Err = Color(0xFFF87171)
 val Dim = Color(0xFF8891A8)
 
+/**
+ * 有「独立功能配置面板」的平台 id。
+ *
+ * 长按这些卡片会弹出对应的 sheet（见 SoulMateApp 里的长按分发）。
+ * 目前：
+ *   · soul     → [SoulFeatureSheet]
+ *   · qingteng → [IvyFeatureSheet]（2026-11-29 方案 B：独立卡片）
+ *
+ * ★ 加新平台时**只改这一处**：PlatformPicker 的 combinedClickable / ⚙ 图标都读它，
+ *   不会再出现「只有 Soul 能长按」这种写死。
+ */
+private val PlatformsWithSheet = setOf("soul", "qingteng")
+
 @Composable
 fun SoulMateApp(
     state: EngineState,
@@ -50,7 +64,6 @@ fun SoulMateApp(
     shizukuOk: Boolean,
     onRequestShizuku: () -> Unit,
     onRun: () -> Unit,
-    onDryRun: () -> Unit,
     onStop: () -> Unit,
     onOpenSettings: () -> Unit,
     onSwitchAccount: () -> Unit,
@@ -60,12 +73,12 @@ fun SoulMateApp(
     onFeaturesChange: (Features) -> Unit,
     floatOk: Boolean,
     onRequestFloat: () -> Unit,
-    monitoring: Boolean = false,
-    onStartMonitor: () -> Unit = {},
-    onStopMonitor: () -> Unit = {},
 ) {
-    // 长按 目标应用 选项时弹出的功能配置框
+    // 长按平台卡片弹出的功能配置框（按平台 id 分支，不再写死 Soul）
     var showSoulSheet by remember { mutableStateOf(false) }
+    var showIvySheet by remember { mutableStateOf(false) }
+    // 「我喜欢类型（全局）」独立 sheet：Soul / 青藤两张卡都能进（方案 B）
+    var showTypeSheet by remember { mutableStateOf(false) }
 
     Box(
         Modifier
@@ -89,7 +102,7 @@ fun SoulMateApp(
             //
             // 修法：
             //   1. 中间部分包一层 verticalScroll
-            //   2. 底部「立即检查/演练」固定住不滚（用户明确要求「别让我找不到按钮」）
+            //   2. 底部「立即检查」固定住不滚（用户明确要求「别让我找不到按钮」）
             //   3. 日志区改成可折叠，默认收起，减少高度占用
             Column(
                 Modifier
@@ -100,12 +113,18 @@ fun SoulMateApp(
                 StatusCards(state)
                 Spacer(Modifier.height(8.dp))
 
-                // 平台选择（长按 目标应用 弹出功能配置）
+                // 平台选择（长按卡片弹出该平台的功能配置）
                 PlatformPicker(
                     selected = selectedPlatforms,
                     onToggle = onTogglePlatform,
-                    onLongPressSoul = { showSoulSheet = true },
-                    soulFeatureSummary = features.summary(),
+                    onLongPress = { id ->
+                        if (id == "soul") showSoulSheet = true
+                        else if (id == "qingteng") showIvySheet = true
+                    },
+                    featureSummaries = mapOf(
+                        "soul" to features.soulSummary(),
+                        "qingteng" to features.ivySummary(),
+                    ),
                     running = state.running,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -158,21 +177,6 @@ fun SoulMateApp(
                     .fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Bg0)))
             ) {
-                // ── 常驻监控开关 ──
-                //
-                // 用户需求（2026-11-24）：
-                // 「回复功能应该是一直时刻监控后台是否有新消息的」
-                //
-                // 开了它就不用再点「立即检查」：
-                //   每 30 秒查一次 目标应用 数据库 mtime，
-                //   有新消息才进入完整扫描 + 回复流程。
-                MonitorBar(
-                    monitoring = monitoring,
-                    running = state.running,
-                    onStart = onStartMonitor,
-                    onStop = onStopMonitor,
-                )
-
                 if (state.running) {
                     Text(
                         "运行中，配置已锁定。要改配置请先点「停止」。",
@@ -181,12 +185,12 @@ fun SoulMateApp(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
                     )
                 }
-                ActionRow(state, onRun, onDryRun, onStop)
+                ActionRow(state, onRun, onStop)
                 Spacer(Modifier.height(8.dp))
             }
         }
 
-        // ── 长按 目标应用 弹出的功能配置框 ──
+        // ── 长按平台卡片弹出的功能配置框 ──
         if (showSoulSheet) {
             SoulFeatureSheet(
                 visible = true,
@@ -194,6 +198,38 @@ fun SoulMateApp(
                 features = features,
                 onChange = onFeaturesChange,
                 onDismiss = { showSoulSheet = false },
+                // 「筛选口径 →」：先关掉平台面板再开 TypeSheet，
+                // 避免两个 Dialog 叠在一起（Android 上会叠成两层遮罩）。
+                onOpenType = {
+                    showSoulSheet = false
+                    showTypeSheet = true
+                },
+            )
+        }
+
+        // ── 青藤之恋的独立卡片（方案 B）：长按青藤卡片弹出 ──
+        if (showIvySheet) {
+            IvyFeatureSheet(
+                visible = true,
+                running = state.running,
+                features = features,
+                onChange = onFeaturesChange,
+                onDismiss = { showIvySheet = false },
+                onOpenType = {
+                    showIvySheet = false
+                    showTypeSheet = true
+                },
+            )
+        }
+
+        // ── 「我喜欢类型（全局）」：两张卡都从这里进，各平台共用一份口径 ──
+        if (showTypeSheet) {
+            TypeSheet(
+                visible = true,
+                running = state.running,
+                features = features,
+                onChange = onFeaturesChange,
+                onDismiss = { showTypeSheet = false },
             )
         }
     }
@@ -326,14 +362,19 @@ private fun StatusCards(state: EngineState) {
  *   · 只勾默认平台（目标应用），未实现的平台一律置灰、不可点
  *   · 未实现的平台即使被历史配置勾上，也会在逻辑里被过滤掉
  *   · 新增平台只需在 Platform 枚举里把 implemented 改成 true，这里自动可点
+ *
+ * ★ 2026-11-29 泛化：原来只有 Soul 卡片能长按弹配置（`onLongPressSoul`、
+ *   `soulFeatureSummary`、isSoul 三个写死的地方）。青藤开了独立卡片之后，
+ *   两张卡都要能长按 → 参数改成 `onLongPress(id)` + `featureSummaries[id]`，
+ *   是否「可长按配功能」由 [PlatformsWithSheet] 决定。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlatformPicker(
     selected: Set<String>,
     onToggle: (String) -> Unit,
-    onLongPressSoul: () -> Unit = {},
-    soulFeatureSummary: String = "",
+    onLongPress: (String) -> Unit = {},
+    featureSummaries: Map<String, String> = emptyMap(),
     running: Boolean = false,
 ) {
     Column(Modifier.padding(horizontal = 20.dp)) {
@@ -372,19 +413,21 @@ private fun PlatformPicker(
                 rowItems.forEach { p ->
                     val enabled = p.implemented
                     val checked = enabled && p.id in selected
-                    val isSoul = p.id == "soul"
+                    // 有独立配置面板的平台：Soul / 青藤。其余平台仍然是单击勾选。
+                    val hasSheet = p.id in PlatformsWithSheet
+                    val summary = featureSummaries[p.id].orEmpty()
 
                     Surface(
                         modifier = Modifier
                             .weight(1f)
                             .then(
                                 if (!enabled) Modifier
-                                else if (isSoul) {
-                                    // 目标应用 卡片：单击=勾选，长按=打开功能配置
+                                else if (hasSheet) {
+                                    // 有面板的卡片：单击=勾选，长按=打开该平台的功能配置
                                     Modifier
                                         .combinedClickable(
                                             onClick = { onToggle(p.id) },
-                                            onLongClick = { onLongPressSoul() },
+                                            onLongClick = { onLongPress(p.id) },
                                         )
                                 } else {
                                     Modifier.clickable { onToggle(p.id) }
@@ -437,10 +480,10 @@ private fun PlatformPicker(
                                         color = Dim.copy(alpha = 0.35f),
                                         fontSize = 9.sp
                                     )
-                                } else if (isSoul && soulFeatureSummary.isNotBlank()) {
+                                } else if (hasSheet && summary.isNotBlank()) {
                                     // 显示当前勾了哪些功能，让用户不点开也知道
                                     Text(
-                                        soulFeatureSummary,
+                                        summary,
                                         color = Accent2.copy(alpha = 0.75f),
                                         fontSize = 9.sp,
                                         maxLines = 1,
@@ -448,8 +491,8 @@ private fun PlatformPicker(
                                     )
                                 }
                             }
-                            // 目标应用 卡片右侧加个设置图标，提示可点
-                            if (isSoul) {
+                            // 有配置面板的卡片右侧加个设置图标，提示可长按
+                            if (hasSheet) {
                                 Text(
                                     "⚙",
                                     color = if (running) Dim.copy(alpha = 0.3f)
@@ -509,8 +552,31 @@ private fun SoulFeatureSheet(
     features: Features,
     onChange: (Features) -> Unit,
     onDismiss: () -> Unit,
+    onOpenType: () -> Unit = {},
 ) {
     if (!visible) return
+
+    // ── 面板上的「当前电量 · 状态」（2026-11-28 电量守护）──
+    //
+    // 每 15 秒刷新一次：电量在充电时会变，阈值也会被用户当场改，
+    // 文案里的「到 N% 恢复」要跟着变。
+    // 只读：BatteryGuard.statusText() 不写任何持久化状态，
+    // 所以这里刷新不会把「暂停」状态改掉。
+    val batteryCtx = androidx.compose.ui.platform.LocalContext.current
+    var batteryStatus by remember(batteryCtx) {
+        mutableStateOf(com.love.soulmate.engine.BatteryGuard.statusText(batteryCtx, features))
+    }
+    LaunchedEffect(
+        batteryCtx,
+        features.batteryPauseBelow,
+        features.batteryResumeAt,
+        features.batteryGuard,
+    ) {
+        while (true) {
+            batteryStatus = com.love.soulmate.engine.BatteryGuard.statusText(batteryCtx, features)
+            kotlinx.coroutines.delay(15_000L)
+        }
+    }
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
@@ -567,6 +633,254 @@ private fun SoulFeatureSheet(
                         .verticalScroll(rememberScrollState())
                 ) {
                     FeatureRow(
+                        checked = features.nightMute,
+                        locked = running,
+                        title = "夜间不发（${features.quietLabel()}）",
+                        desc = "时段内照常读消息、做判断、做记录，只是不发；回复留到白天",
+                        onChange = { onChange(features.copy(nightMute = it)) },
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    // ── 电量守护（2026-11-28 新增）──
+                    //
+                    // 用户原话：「手机电量低于 20 后就停止 soulmate，
+                    //          等手机电量到了 80 之后继续；这个也加个配置」
+                    //
+                    // 放在「夜间不发」旁边：两个都是**全局的「什么情况下别干活」**，
+                    // 和下面那些「干什么活」的开关不是一类。
+                    //
+                    // 阈值用 ChoiceRow 的按钮写法（没有现成的数字选择器），
+                    // 和青藤年龄 / 清理条数那里的做法一致。
+                    FeatureRow(
+                        checked = features.batteryGuard,
+                        locked = running,
+                        title = "电量守护",
+                        desc = "低于 ${features.batteryPauseBelow}% 暂停，达到 " +
+                            "${features.batteryResumeAt}% 恢复（中间不来回抖）",
+                        onChange = { onChange(features.copy(batteryGuard = it)) },
+                    )
+                    if (features.batteryGuard) {
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "低于",
+                            suffix = "% 暂停",
+                            options = listOf(5, 10, 15, 20, 30, 40, 50),
+                            current = features.batteryPauseBelow,
+                            locked = running,
+                            // ★ 恢复阈值必须比暂停阈值高至少 10（见 BatteryGuard.RESUME_GAP），
+                            //   否则两个阈值撞在一起就退化成单阈值、会来回抖。
+                            //   这里选完立刻把 resumeAt 提上去，和青藤年龄那里的夹法一样。
+                            onPick = { v ->
+                                val (pb, ra) = com.love.soulmate.engine.BatteryGuard
+                                    .sanitize(v, features.batteryResumeAt)
+                                onChange(
+                                    features.copy(
+                                        batteryPauseBelow = pb,
+                                        batteryResumeAt = ra,
+                                    )
+                                )
+                            },
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        ChoiceRow(
+                            label = "达到",
+                            suffix = "% 恢复",
+                            options = listOf(30, 40, 50, 60, 70, 80, 90, 100),
+                            current = features.batteryResumeAt,
+                            locked = running,
+                            onPick = { v ->
+                                val (pb, ra) = com.love.soulmate.engine.BatteryGuard
+                                    .sanitize(features.batteryPauseBelow, v)
+                                onChange(
+                                    features.copy(
+                                        batteryPauseBelow = pb,
+                                        batteryResumeAt = ra,
+                                    )
+                                )
+                            },
+                        )
+                        // 当前电量 + 状态（只读）。UI 侧每 15 秒刷新一次，
+                        // 刷新源见 SoulFeatureSheet 里的 batteryStatus 参数。
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "当前：$batteryStatus",
+                            color = Dim.copy(alpha = 0.62f),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    FeatureRow(
+                        checked = features.monitor,
+                        locked = running,
+                        title = "常驻监控",
+                        desc = "勾选后自动开启：每 30 秒查一次新消息并自动处理，不用点「立即检查」",
+                        onChange = { onChange(features.copy(monitor = it)) },
+                    )
+                    // ── 启动时自动开始（2026-11-28 新增）──
+                    //
+                    // 为什么要有这一行：`monitor` 默认就是开的，所以原来一打开 App
+                    // 就自己跑起来（Soul 被拉前台、青藤被截图），用户连设置都没看到，
+                    // dry-run 之类的测试根本没法安全进行。
+                    // 现在「监控功能开不开」和「启动时要不要自动跑」拆成两个开关：
+                    // 这一行默认**关**，打开 App 只显示主界面，要跑手动点「开始」。
+                    //
+                    // ★ 不受 running 锁：它只影响**下一次启动**，运行中改它不改变当前这轮，
+                    //   锁住反而让人以为「在跑就没法改这个」。
+                    FeatureRow(
+                        checked = features.autoStartOnLaunch,
+                        locked = false,
+                        title = "启动时自动开始",
+                        desc = "默认关。关掉后打开 App 只显示主界面，要在面板上点「开始」才跑监控",
+                        onChange = { onChange(features.copy(autoStartOnLaunch = it)) },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    FeatureRow(
+                        checked = features.allAccounts,
+                        locked = running,
+                        title = "多账号轮跑",
+                        desc = "每轮自动切换到 Soul 里所有已登录账号各跑一遍，跑完切回原账号",
+                        onChange = { onChange(features.copy(allAccounts = it)) },
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    // ── 筛选口径（2026-11-29 拆成独立 sheet）──
+                    //
+                    // 原来「我喜欢类型（全局）」这一大块（年龄/身高/及格线/地区，约 125 行）
+                    // 直接铺在这里，占掉了整个面板的一半高度，而它和任何单个平台的功能开关
+                    // 都无关 —— 是各平台共用的一份口径。
+                    //
+                    // ★ 现在抽成 [TypeSheet]，Soul 和青藤两张卡都有这一行入口（方案 B），
+                    //   谁点进来看到的是同一份配置，改一处两边都生效。
+                    FeatureRowEntry(
+                        title = "筛选口径（我喜欢类型）",
+                        desc = features.typeSummary(),
+                        enabled = !running,
+                        onClick = onOpenType,
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // ── 小红书（2026-11-27 新增）──
+                    //
+                    // 只做「她最后说的 → 生成 → 发送」，不做主动私信。
+                    // 未互关每天只能发 1 条，所以下面还有一层全局每日上限。
+                    FeatureRow(
+                        checked = features.xhsReply,
+                        locked = running,
+                        title = "小红书回复",
+                        desc = "读小红书消息列表，最后一条是她说的就回（未互关每天限 1 条）",
+                        onChange = { onChange(features.copy(xhsReply = it)) },
+                    )
+                    if (features.xhsReply) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier.padding(start = 28.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("每天最多", color = Dim.copy(alpha = 0.6f), fontSize = 11.sp)
+                            Spacer(Modifier.width(4.dp))
+                            listOf(1, 2, 3).forEach { n ->
+                                val picked = n == features.xhsDailyLimit
+                                Surface(
+                                    modifier = if (running) Modifier
+                                    else Modifier.clickable {
+                                        onChange(features.copy(xhsDailyLimit = n))
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = when {
+                                        running -> CardBg.copy(alpha = 0.3f)
+                                        picked -> Accent.copy(alpha = 0.28f)
+                                        else -> CardBg
+                                    },
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (picked && !running) Accent else Color.Transparent
+                                    ),
+                                ) {
+                                    Text(
+                                        "$n",
+                                        color = when {
+                                            running -> Dim.copy(alpha = 0.4f)
+                                            picked -> Accent2
+                                            else -> Dim
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = if (picked) FontWeight.SemiBold
+                                        else FontWeight.Normal,
+                                        modifier = Modifier.padding(
+                                            horizontal = 16.dp, vertical = 6.dp
+                                        )
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(2.dp))
+                            Text("条", color = Dim.copy(alpha = 0.5f), fontSize = 11.sp)
+                        }
+                        // 读主页素材（任务 B）：进她主页读简介/属地当素材。
+                        // 默认关 —— 每人多花 3-5 秒，且主页结构还没在真机摸过。
+                        Spacer(Modifier.height(10.dp))
+                        FeatureRow(
+                            checked = features.xhsReadProfile,
+                            locked = running,
+                            title = "读主页素材",
+                            desc = "进她主页读简介/属地当素材（每人多花几秒，实验性）",
+                            onChange = { onChange(features.copy(xhsReadProfile = it)) },
+                        )
+                        // 只看最近 N 天（任务 C1）：用列表行上的时间在点进去之前
+                        // 判掉旧会话，省掉「回顶部→往下翻→点开→退出」这一套。
+                        // 0 = 不限（默认，不改变现有行为）。
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            Modifier.padding(start = 28.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("只看最近", color = Dim.copy(alpha = 0.6f), fontSize = 11.sp)
+                            Spacer(Modifier.width(4.dp))
+                            listOf(0, 1, 3, 7).forEach { n ->
+                                val picked = n == features.xhsMaxDays
+                                Surface(
+                                    modifier = if (running) Modifier
+                                    else Modifier.clickable {
+                                        onChange(features.copy(xhsMaxDays = n))
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = when {
+                                        running -> CardBg.copy(alpha = 0.3f)
+                                        picked -> Accent.copy(alpha = 0.28f)
+                                        else -> CardBg
+                                    },
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (picked && !running) Accent else Color.Transparent
+                                    ),
+                                ) {
+                                    Text(
+                                        if (n == 0) "不限" else "$n",
+                                        color = when {
+                                            running -> Dim.copy(alpha = 0.4f)
+                                            picked -> Accent2
+                                            else -> Dim
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = if (picked) FontWeight.SemiBold
+                                        else FontWeight.Normal,
+                                        modifier = Modifier.padding(
+                                            horizontal = 16.dp, vertical = 6.dp
+                                        )
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(2.dp))
+                            Text("天", color = Dim.copy(alpha = 0.5f), fontSize = 11.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    FeatureRow(
                         checked = features.match,
                         locked = running,
                         title = "灵魂匹配",
@@ -579,10 +893,30 @@ private fun SoulFeatureSheet(
                         checked = features.reply,
                         locked = running,
                         title = "回复会话",
-                        desc = "扫聊天列表，回她最后说的话",
+                        desc = "逐个打开会话，最后一条是她说的就回",
                         onChange = { onChange(features.copy(reply = it)) },
                     )
                     Spacer(Modifier.height(12.dp))
+
+                    // ★ 连续回复（用户要求 2026-11-26）
+                    if (features.reply) {
+                        FeatureRow(
+                            checked = features.multiReply,
+                            locked = running,
+                            title = "连续回复",
+                            desc = "第一句偏短时再补一句（不会追问，只补充想法）",
+                            onChange = { onChange(features.copy(multiReply = it)) },
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(12.dp))
+                        FeatureRow(
+                            checked = features.previewSkip,
+                            locked = running,
+                            title = "预判跳过",
+                            desc = "列表预览和我最后发的那句一模一样（不少于 6 个字）→ 她没回，不打开",
+                            onChange = { onChange(features.copy(previewSkip = it)) },
+                        )
+                    }
 
                     FeatureRow(
                         checked = features.miracleBell,
@@ -606,7 +940,7 @@ private fun SoulFeatureSheet(
                         checked = features.deleteDeadChats,
                         locked = running,
                         title = "删除废弃会话",
-                        desc = "匹配跑完后，删掉我发完、她没回的会话",
+                        desc = "回复时发现最后一条是我发的：超过 N 天没回，或属地不在选中地区（删前现场核实）",
                         onChange = { onChange(features.copy(deleteDeadChats = it)) },
                     )
                     Spacer(Modifier.height(12.dp))
@@ -743,24 +1077,68 @@ private fun SoulFeatureSheet(
                         }
                     }
 
-                // ★ 地区多选（只在勾了「删除废弃会话」时显示）
+                // ★ 删除规则配置（2026-11-26 简化）
                 //
-                // 用户要求（2026-11-25）：
-                // 「删除的规则是超过3天没有新的聊天，然后不在我选择的地区」
-                // 「这个也可以做一个多选框配置，默认是江浙沪」
+                // 用户要求：
+                // 「超过N天的记录直接删除，非选中地域的也删除，
+                //   这两个是命中一个条件就删除，两个都弄成配置」
+                // 「地域不要详细到市，到省就行」
                 if (features.deleteDeadChats) {
                     Spacer(Modifier.height(14.dp))
+
+                    // ── 天数（命中即删）──
                     Text(
-                        "可接受地区（不在这些地方的会被删）",
+                        "多少天没新消息就删（0 = 不按天数删）",
+                        color = Dim.copy(alpha = 0.6f),
+                        fontSize = 11.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        listOf(0, 1, 2, 3, 5, 7, 14, 30).forEach { d ->
+                            val sel = features.deadChatDays == d
+                            Surface(
+                                modifier = Modifier.clickable(enabled = !running) {
+                                    if (!running) onChange(features.copy(deadChatDays = d))
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                color = when {
+                                    running -> Color(0xFF232B3D)
+                                    sel -> Accent.copy(alpha = 0.22f)
+                                    else -> Color(0xFF232B3D)
+                                },
+                            ) {
+                                Text(
+                                    if (d == 0) "关" else "$d",
+                                    color = when {
+                                        running -> Dim.copy(alpha = 0.4f)
+                                        sel -> Accent2
+                                        else -> Dim.copy(alpha = 0.7f)
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold
+                                    else FontWeight.Normal,
+                                    modifier = Modifier.padding(
+                                        horizontal = 9.dp, vertical = 5.dp
+                                    ),
+                                )
+                            }
+                            Spacer(Modifier.width(5.dp))
+                        }
+                        Text("天", color = Dim.copy(alpha = 0.5f), fontSize = 11.sp)
+                    }
+
+                    // ── 地区（命中即删）──
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "可接受地区（IP 不在这里的也删，命中任一条件即删）",
                         color = Dim.copy(alpha = 0.6f),
                         fontSize = 11.sp,
                     )
                     Spacer(Modifier.height(8.dp))
 
-                    // 分两行排，避免一行挤太多
                     val all = Features.ALL_REGIONS
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        all.chunked(6).forEach { rowItems ->
+                        all.chunked(7).forEach { rowItems ->
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -827,6 +1205,631 @@ private fun SoulFeatureSheet(
     }
 }
 
+/**
+ * 青藤之恋的独立功能面板（2026-11-29 · 方案 B）。
+ *
+ * ── 为什么单独一张 ──
+ *   青藤三个阶段（村口评论 / 清理喜欢 / 私信 dry-run）原来混在 Soul 的面板里，
+ *   而青藤的卡片一直 `implemented=false`、点不开，于是「青藤的开关」只能从
+ *   Soul 的长按面板里找 —— 用户根本联想不到。
+ *   放行青藤卡片之后，长按青藤卡片就打开这个框。
+ *
+ * ── 锁定逻辑和 SoulFeatureSheet 一致 ──
+ *   `running` 时整块只读（本轮已经按旧值跑完了，运行中改没有意义），
+ *   顶部会明说「运行中不可改 · 要改配置请先停止运行」。
+ *
+ * ── 三段各自独立 ──
+ *   1. 村口评论   —— 公开发言，带分段 / 每天几条 / 人像筛选
+ *   2. 清理喜欢   —— 不可逆（只能取消不能撤销），随机单人、慢节奏
+ *   3. 私信 dry-run —— 只读，不发送、不调模型
+ *   三者互不依赖，各自一个总开关。
+ */
+@Composable
+private fun IvyFeatureSheet(
+    visible: Boolean,
+    running: Boolean,
+    features: Features,
+    onChange: (Features) -> Unit,
+    onDismiss: () -> Unit,
+    onOpenType: () -> Unit = {},
+) {
+    if (!visible) return
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 620.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFF1B2233),
+        ) {
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+                // 标题行
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "青藤之恋 · 功能配置",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (running) "运行中不可改" else "勾了才跑",
+                        color = if (running) Color(0xFFFFA726) else Dim.copy(alpha = 0.55f),
+                        fontSize = 10.sp
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "关闭",
+                        color = Accent2,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable { onDismiss() }
+                    )
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (running) "要改配置请先停止运行"
+                    else "长按青藤卡片可再次打开这个框",
+                    color = Dim.copy(alpha = 0.5f),
+                    fontSize = 10.sp
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                Column(
+                    Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    // ── 筛选口径入口（方案 B：抽成独立 sheet，两张卡都能进）──
+                    FeatureRowEntry(
+                        title = "筛选口径（我喜欢类型）",
+                        desc = features.typeSummary(),
+                        enabled = !running,
+                        onClick = onOpenType,
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    // ── 村口评论 ──
+                    FeatureRow(
+                        checked = features.ivyComment,
+                        locked = running,
+                        title = "村口评论",
+                        desc = "读村口动态，按偏好筛人后评论（每天 ${features.ivyCommentDaily} 条）",
+                        onChange = { onChange(features.copy(ivyComment = it)) },
+                    )
+                    if (features.ivyComment) {
+                        // 分段：同城 / 发现（**没有「关注」，原因见 Features.ivyCommentCity**）
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "分段",
+                            options = listOf(1, 0),
+                            current = if (features.ivyCommentCity) 1 else 0,
+                            locked = running,
+                            display = { if (it == 1) "同城" else "发现" },
+                            onPick = { onChange(features.copy(ivyCommentCity = it == 1)) },
+                        )
+
+                        // 每天最多几条。「同城」「发现」共用一个计数（见 runIvyComments）
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "每天最多",
+                            suffix = "条",
+                            options = listOf(1, 3, 5),
+                            current = features.ivyCommentDaily,
+                            locked = running,
+                            onPick = { onChange(features.copy(ivyCommentDaily = it)) },
+                        )
+
+                        // 人像筛选（及格线口径在独立 sheet「筛选口径」里）
+                        Spacer(Modifier.height(10.dp))
+                        FeatureRow(
+                            checked = features.ivyPortraitFilter,
+                            locked = running,
+                            title = "人像筛选",
+                            desc = "进她主页看相册大图：偏瘦、甜美可爱、二次元气质；没照片的跳过",
+                            onChange = { onChange(features.copy(ivyPortraitFilter = it)) },
+                        )
+                    }
+
+                    // ── 清理「我喜欢的」──
+                    //
+                    // ★ 为什么不套在 `if (features.ivyComment)` 里：
+                    //   这两件事是两个独立功能（评论村口动态 / 取消喜欢过的人），
+                    //   用户可能只想清理列表、完全不想评论。套在里面会导致
+                    //   「不勾评论就永远看不到清理开关」。
+                    //
+                    // ★ 默认关：取消喜欢是**不可逆**的，删错了没有撤销。
+                    // ★★ 2026-11-28 用户决定改成「随机单人、慢节奏」★★
+                    //   用户原话：「一个人一个人的去取消，一次性对所有人是太浪费时间，
+                    //   每次最多花十分钟，随机选择一个人点开，不追求一次性删完」。
+                    Spacer(Modifier.height(10.dp))
+                    FeatureRow(
+                        checked = features.ivyCleanLikes,
+                        locked = running,
+                        title = "清理喜欢列表",
+                        desc = "随机挑卡片看脸：看不清脸 / 分数 ≤ " +
+                            "${Features.clampFacePass(features.ivyCleanFacePass)} 的取消喜欢" +
+                            "（相互喜欢和高颜值不动，每次随机看 " +
+                            "${Features.clampCleanMax(features.ivyCleanMax)} 人）",
+                        onChange = { onChange(features.copy(ivyCleanLikes = it)) },
+                    )
+                    if (features.ivyCleanLikes) {
+                        // 每次运行随机看几张卡（不可逆，先小量试）
+                        // ★ 2026-11-28：选项从 [0,1,2,5,10,20] 收到 [1,2,3,5] ——
+                        //   用户明确不要「一次性对所有人」，选项里就不该再出现 10/20。
+                        //   「不删」仍然做得到：把上面那个总开关关掉即可，不必留一个 0 档。
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "每次随机看",
+                            suffix = "人",
+                            options = listOf(1, 2, 3, 5),
+                            current = Features.clampCleanMax(features.ivyCleanMax),
+                            locked = running,
+                            display = { "$it" },
+                            onPick = {
+                                onChange(features.copy(ivyCleanMax = Features.clampCleanMax(it)))
+                            },
+                        )
+                        // ★ 2026-11-28 用户要求的节奏说明：写得越具体，
+                        //   越不容易被误解成「一次把列表清空」。
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "每次随机挑一张卡看脸，10 分钟内结束，不追求一次删完",
+                            color = Dim.copy(alpha = 0.45f),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
+                        // 脸评分及格线：<= 这个分就取消
+                        // ★ 取值由 Features.clampFacePass 夹在 1..5（见该常量注释：
+                        //   模型单票最低就是 5，线放到 6 以上等于把整页人全判不合格）
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "及格线",
+                            suffix = "分",
+                            options = listOf(3, 4, 5),
+                            current = Features.clampFacePass(features.ivyCleanFacePass),
+                            locked = running,
+                            onPick = {
+                                onChange(
+                                    features.copy(
+                                        ivyCleanFacePass = Features.clampFacePass(it)
+                                    )
+                                )
+                            },
+                        )
+                        // ★ 调参实验的结论必须写在用户看得见的地方：
+                        //   现有视觉模型在「5 分」这一档同时装着该删和该留的人，
+                        //   按 5 删实测错删约 10%，所以默认停在 4（保守档）。
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "及格线旁提示：现有模型 5 分档分不开，建议保持 4",
+                            color = Accent2.copy(alpha = 0.7f),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "只能取消，不能撤销。默认一次只随机看一个人，看过日志再调大。" +
+                                "需要视觉模型已启用，否则一个都不动。",
+                            color = Dim.copy(alpha = 0.45f),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    // ── 私信 dry-run ──
+                    //
+                    // 数据层（Features.ivyInboundDryRun）和编排层（Orchestrator 的
+                    // runIvyInboundDryRun）早就有了，只是一直没有出口 —— 这里补上。
+                    //
+                    // ★ 和「村口评论」一样不套在 `if (features.ivyComment)` 里：
+                    //   两者独立（评论是公开发言，私信是读别人的会话）。
+                    // ★ locked 用 `running`：这个开关会真的去驱动导航进出会话，
+                    //   运行中改它没有意义（本轮已经按旧值跑完了）。
+                    FeatureRow(
+                        checked = features.ivyInboundDryRun,
+                        locked = running,
+                        title = "私信 dry-run",
+                        desc = "进已读会话读结构，只记日志不发送不调模型。" +
+                            "一轮最多 ${features.ivyInboundMaxThreads} 条",
+                        onChange = { onChange(features.copy(ivyInboundDryRun = it)) },
+                    )
+                    if (features.ivyInboundDryRun) {
+                        // 一轮进几条会话。取值由 Features.sanitizeInboundMaxThreads 夹在 1..10
+                        // （下限 1 而不是 0：勾了就至少扫 1 条，0 会变成静默空转）
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceRow(
+                            label = "一轮最多",
+                            suffix = "条",
+                            options = listOf(1, 2, 3, 5, 8, 10),
+                            current = Features.sanitizeInboundMaxThreads(
+                                features.ivyInboundMaxThreads
+                            ),
+                            locked = running,
+                            onPick = {
+                                onChange(
+                                    features.copy(
+                                        ivyInboundMaxThreads =
+                                            Features.sanitizeInboundMaxThreads(it)
+                                    )
+                                )
+                            },
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "每条都要「点开 → 等 1.5s → dump → 退出 → 等 1.2s」，" +
+                                "10 条就接近 30 秒纯等待；未读会话一律不进。",
+                            color = Dim.copy(alpha = 0.45f),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                // 完成按钮
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onDismiss() },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Accent.copy(alpha = 0.9f),
+                ) {
+                    Text(
+                        "完成",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(vertical = 11.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 「我喜欢类型（全局）」独立 sheet（2026-11-29 · 方案 B）。
+ *
+ * ── 为什么独立 ──
+ *   这份配置**不属于任何一个平台**：年龄 / 身高 / 及格线 / 地区是各平台共用的
+ *   筛选口径（Soul 的同城看脸、青藤的村口评论都读它，以后牵手/探探/她说/陌陌
+ *   也读同一份）。原来它整块铺在 Soul 的功能面板里，既占高度，
+ *   语义上也不对 —— 用户会以为「这是 Soul 的设置」。
+ *
+ * ── 入口 ──
+ *   Soul 面板和青藤面板各有一行「筛选口径 →」，点进来都是这一个框，
+ *   改一处两边都生效（features.type* 是同一份字段）。
+ *
+ * ── 写法 ──
+ *   年龄 / 身高用两个 ChoiceRow 互相夹（onPick 过 Features.sanitizeTypeAge /
+ *   sanitizeTypeHeight，保证 min<=max），及格线用 ChoiceRow，
+ *   地区用「删除废弃会话」那块的省级多选网格。
+ */
+@Composable
+private fun TypeSheet(
+    visible: Boolean,
+    running: Boolean,
+    features: Features,
+    onChange: (Features) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!visible) return
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 620.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFF1B2233),
+        ) {
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+                // 标题行
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "我喜欢类型（全局）",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (running) "运行中不可改" else "各平台共用",
+                        color = if (running) Color(0xFFFFA726) else Dim.copy(alpha = 0.55f),
+                        fontSize = 10.sp
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "关闭",
+                        color = Accent2,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable { onDismiss() }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Soul 的同城看脸和青藤的村口评论都按这一份口径筛；以后接别的平台也用这份。",
+                    color = Dim.copy(alpha = 0.5f),
+                    fontSize = 10.sp
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                Column(
+                    Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    // 年龄区间：选的时候夹一下，保证 min <= max 且在 18–60 内
+                    ChoiceRow(
+                        label = "年龄从",
+                        suffix = "岁",
+                        options = listOf(18, 20, 22, 24, 26),
+                        current = features.typeAgeMin,
+                        locked = running,
+                        onPick = { v ->
+                            val (lo, hi) = Features.sanitizeTypeAge(v, features.typeAgeMax)
+                            onChange(features.copy(typeAgeMin = lo, typeAgeMax = hi))
+                        },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    ChoiceRow(
+                        label = "到",
+                        suffix = "岁",
+                        options = listOf(22, 24, 26, 27, 28, 30),
+                        current = features.typeAgeMax,
+                        locked = running,
+                        onPick = { v ->
+                            val (lo, hi) = Features.sanitizeTypeAge(features.typeAgeMin, v)
+                            onChange(features.copy(typeAgeMin = lo, typeAgeMax = hi))
+                        },
+                    )
+                    // 身高区间：同一套夹法（120–220，min <= max）
+                    Spacer(Modifier.height(6.dp))
+                    ChoiceRow(
+                        label = "身高从",
+                        suffix = "cm",
+                        options = listOf(140, 145, 150, 155, 160),
+                        current = features.typeHeightMin,
+                        locked = running,
+                        onPick = { v ->
+                            val (lo, hi) = Features.sanitizeTypeHeight(v, features.typeHeightMax)
+                            onChange(features.copy(typeHeightMin = lo, typeHeightMax = hi))
+                        },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    ChoiceRow(
+                        label = "到",
+                        suffix = "cm",
+                        options = listOf(155, 160, 165, 170, 175, 180),
+                        current = features.typeHeightMax,
+                        locked = running,
+                        onPick = { v ->
+                            val (lo, hi) = Features.sanitizeTypeHeight(features.typeHeightMin, v)
+                            onChange(features.copy(typeHeightMin = lo, typeHeightMax = hi))
+                        },
+                    )
+                    // 及格线（0–100）：全局这份没有独立开关，无条件展示
+                    Spacer(Modifier.height(6.dp))
+                    ChoiceRow(
+                        label = "及格线",
+                        suffix = "分",
+                        options = listOf(50, 60, 70),
+                        current = features.typePortraitPass,
+                        locked = running,
+                        onPick = {
+                            onChange(
+                                features.copy(typePortraitPass = Features.clampTypePass(it))
+                            )
+                        },
+                    )
+
+                    // 可接受地区（省级多选，至少留一个）
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "可接受地区（省级，各平台共用）",
+                        color = Dim.copy(alpha = 0.6f),
+                        fontSize = 11.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Features.ALL_REGIONS.chunked(7).forEach { rowItems ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                rowItems.forEach { region ->
+                                    val picked = region in features.typeRegions
+                                    Surface(
+                                        modifier = Modifier.clickable(enabled = !running) {
+                                            if (running) return@clickable
+                                            val next = features.typeRegions.toMutableSet()
+                                            if (picked) next.remove(region) else next.add(region)
+                                            if (next.isEmpty()) return@clickable  // 至少留一个
+                                            onChange(features.copy(typeRegions = next))
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = when {
+                                            running -> Color(0xFF232B3D)
+                                            picked -> Accent.copy(alpha = 0.22f)
+                                            else -> Color(0xFF232B3D)
+                                        },
+                                    ) {
+                                        Text(
+                                            region,
+                                            color = when {
+                                                running -> Dim.copy(alpha = 0.4f)
+                                                picked -> Accent2
+                                                else -> Dim.copy(alpha = 0.7f)
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = if (picked) FontWeight.SemiBold
+                                            else FontWeight.Normal,
+                                            modifier = Modifier.padding(
+                                                horizontal = 10.dp, vertical = 5.dp
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                // 完成按钮
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onDismiss() },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Accent.copy(alpha = 0.9f),
+                ) {
+                    Text(
+                        "完成",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(vertical = 11.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 「点这里进下一个面板」的一行（带 › 箭头）。
+ *
+ * 用途：面板里那些**不放开关、只放入口**的项（目前是「筛选口径 →」）。
+ * 视觉上刻意和 [FeatureRow] 区分：FeatureRow 左边是 checkbox，
+ * 这里是一整行可点的卡片，避免用户以为「点勾选框能关掉筛选口径」。
+ */
+@Composable
+private fun FeatureRowEntry(
+    title: String,
+    desc: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF232B3D))
+            .clickable(enabled = enabled) { if (enabled) onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = if (enabled) Color.White else Dim.copy(alpha = 0.5f),
+                fontSize = 12.sp
+            )
+            Text(
+                desc,
+                color = Dim.copy(alpha = 0.5f),
+                fontSize = 10.sp,
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "›",
+            color = if (enabled) Accent2.copy(alpha = 0.85f) else Dim.copy(alpha = 0.3f),
+            fontSize = 16.sp,
+        )
+    }
+}
+
+/**
+ * 一行「选项按钮组」（`每天最多 [1][3][5] 条` 那种写法）。
+ *
+ * ── 为什么抽出来 ──
+ *   面板里已经有 4 处一模一样的 Surface 按钮组（每天最多 / 每轮 / 只看最近 / 天数），
+ *   青藤那块还要再来 5 组。抽一个就不会再复制粘贴出一堆字号不一致的副本。
+ *   老的四处**没动**（正在用，改它们只会引入回归风险）。
+ *
+ * @param options  每个选项的「值」（不一定是显示文字，见 [display]）
+ * @param current  当前选中的值
+ * @param suffix   单位文字（「条」「个」「岁」「分」），空则不显示
+ * @param display  值 → 显示文字；默认直接 toString
+ */
+@Composable
+private fun <T> ChoiceRow(
+    label: String,
+    options: List<T>,
+    current: T,
+    locked: Boolean,
+    suffix: String = "",
+    display: (T) -> String = { it.toString() },
+    onPick: (T) -> Unit,
+) {
+    Row(
+        Modifier
+            .padding(start = 28.dp)
+            // 年龄那一行有 5 个选项，窄屏会超出面板宽度 → 允许横向滚，
+            // 而不是让最后一个选项被裁掉（裁掉就选不到 26/28）。
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = Dim.copy(alpha = 0.6f), fontSize = 11.sp)
+        Spacer(Modifier.width(4.dp))
+        options.forEach { v ->
+            val picked = v == current
+            Surface(
+                modifier = if (locked) Modifier else Modifier.clickable { onPick(v) },
+                shape = RoundedCornerShape(8.dp),
+                color = when {
+                    locked -> CardBg.copy(alpha = 0.3f)
+                    picked -> Accent.copy(alpha = 0.28f)
+                    else -> CardBg
+                },
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (picked && !locked) Accent else Color.Transparent
+                ),
+            ) {
+                Text(
+                    display(v),
+                    color = when {
+                        locked -> Dim.copy(alpha = 0.4f)
+                        picked -> Accent2
+                        else -> Dim
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+        if (suffix.isNotEmpty()) {
+            Spacer(Modifier.width(2.dp))
+            Text(suffix, color = Dim.copy(alpha = 0.5f), fontSize = 11.sp)
+        }
+    }
+}
+
 /** 一行功能开关 */
 @Composable
 private fun FeatureRow(
@@ -871,7 +1874,6 @@ private fun FeatureRow(
 private fun ActionRow(
     state: EngineState,
     onRun: () -> Unit,
-    onDryRun: () -> Unit,
     onStop: () -> Unit,
 ) {
     Row(
@@ -900,17 +1902,6 @@ private fun ActionRow(
                 Spacer(Modifier.width(10.dp))
                 Text("停止", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
-            OutlinedButton(
-                onClick = { },
-                enabled = false,
-                modifier = Modifier.height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = Dim.copy(alpha = 0.4f)
-                )
-            ) {
-                Text("演练", fontSize = 14.sp)
-            }
         } else {
             Button(
                 onClick = onRun,
@@ -921,16 +1912,6 @@ private fun ActionRow(
                 Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("立即检查", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
-            OutlinedButton(
-                onClick = onDryRun,
-                modifier = Modifier.height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Accent2)
-            ) {
-                Icon(Icons.Default.Visibility, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("演练", fontSize = 14.sp)
             }
         }
     }
@@ -1085,92 +2066,5 @@ private fun LogRow(item: LogItem) {
             lineHeight = 17.sp,
             modifier = Modifier.weight(1f)
         )
-    }
-}
-
-/**
- * 常驻监控开关条。
- *
- * 用户需求（2026-11-24）：
- * 「回复功能应该是一直时刻监控后台是否有新消息的」
- *
- * 开：每 30 秒查一次数据库，有新消息就跑一轮回复，全程无人值守
- * 关：只在你点「立即检查」时跑一轮
- */
-@Composable
-private fun MonitorBar(
-    monitoring: Boolean,
-    running: Boolean,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = if (monitoring) Color(0x331B5E20) else CardBg.copy(alpha = 0.8f),
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            if (monitoring) Color(0xFF4CAF50) else Color.Transparent
-        ),
-    ) {
-        Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                if (monitoring) "🔭" else "💤",
-                fontSize = 16.sp
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    if (monitoring) "常驻监控中" else "常驻监控",
-                    color = if (monitoring) Color(0xFF81C784) else Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    if (monitoring) "每 30 秒检查一次，有新消息自动回复"
-                    else "开启后不用再点「立即检查」，新消息自动处理",
-                    color = Dim.copy(alpha = 0.6f),
-                    fontSize = 10.sp,
-                    lineHeight = 14.sp
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            if (monitoring) {
-                Surface(
-                    modifier = Modifier.clickable { onStop() },
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFFB3261E).copy(alpha = 0.9f),
-                ) {
-                    Text(
-                        "停止",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                    )
-                }
-            } else {
-                Surface(
-                    modifier = if (running) Modifier
-                    else Modifier.clickable { onStart() },
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (running) CardBg.copy(alpha = 0.4f)
-                    else Color(0xFF1B5E20).copy(alpha = 0.9f),
-                ) {
-                    Text(
-                        "开启",
-                        color = if (running) Dim.copy(alpha = 0.4f) else Color(0xFFA5D6A7),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
-                    )
-                }
-            }
-        }
     }
 }

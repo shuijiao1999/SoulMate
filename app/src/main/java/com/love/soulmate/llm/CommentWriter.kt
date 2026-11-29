@@ -55,8 +55,8 @@ object CommentWriter {
                 append("\n她显示在同城（").append(ip).append("）。\n")
             }
             append("\n写一条评论。硬性要求：\n")
-            append("- 6-14 个字，绝对不能超过 16 个字\n")
-            append("- 不要用句号、感叹号、省略号\n")
+            append("- 5-20 个字，短一点更好，绝对不能超过 20 个字\n")
+            append("- 不要用句号、感叹号、省略号、问号\n")
             append("- 不要问问题（评论不是搭讪，问了显得急）\n")
             append("- 必须让人看出你认真看了这条内容（提到她写的具体东西）\n")
             append("- 不要复述她的话，要接出你自己的反应或看法\n")
@@ -67,26 +67,104 @@ object CommentWriter {
             append("\n只输出评论本身，不要引号，不要解释。")
         }
 
-        repeat(2) {
-            val r = Llm.ask(SYSTEM, prompt)
-            if (!r.ok) return null
-            var text = Llm.unwrap(r.text)
-            if (!check(text)) text = autoFix(text)
-            if (check(text)) return text
-        }
-        return null
+        return generateWith(COMMENT_MAX_TOKENS, prompt, body)
     }
 
-    private const val SYSTEM =
-        "你在帮一个男生在社交 App 的公开评论区留言。" +
-                "他的说话习惯：极短、几乎不用句末标点、不用 emoji、不客套。" +
-                "只输出评论内容本身，不带任何解释或引号。"
+    /**
+     * 评论类调用的 maxTokens。
+     *
+     * ★ 2026-11-28：评论目标 5-20 字，150 个 token 足够。
+     *   和回复一样，额度越宽越容易写成「评论员腔」的长句。
+     */
+    internal const val COMMENT_MAX_TOKENS = 150
+
+    /** 生成后的重试次数上限（含首次） */
+    private const val MAX_ATTEMPTS = 3
+
+    /**
+     * 生成 + 过 [VoiceLint] + 带原因重试。
+     *
+     * ── 为什么评论也过同一个 lint ──
+     *   用户要求「套用同一套长度、标点、不复述、不解释规则」。
+     *   但不是所有规则都适合评论：
+     *     · R17（我开头）/R18（两段式）/R19（连续问句）只看「回复序列」，
+     *       评论是单条、公开的，`strictStructure = false` 直接跳过这三条
+     *     · 其余（长度/标点/emoji/复述/书面语/共情套话/熟人词）照样判
+     *
+     * ── 为什么这里不需要「择优」这一步（2026-11-28 第二轮核对过）──
+     *   评论走 `strictStructure = false`，而 R17/R18/R19 正好是仅有的三条软性规则，
+     *   所以**评论能命中的每一条都是硬性**。「任一条违规就不发」和
+     *   「硬性不为空就不发」在这里完全等价 —— 保持现在的直白写法即可。
+     *   如果以后给评论放开结构类规则，这里要改成和 [Replier] 一样的候选择优。
+     *
+     * @param postBody 帖子正文，作为「复述」判定的对照（不能照抄帖主的话）
+     */
+    internal fun generateWith(maxTokens: Int, prompt: String, postBody: String): String? {
+        val lintCtx = VoiceLint.Ctx(
+            herMsgs = listOf(postBody),
+            // 评论没有「我说过的话」序列，结构类规则不适用
+            mine = emptyList(),
+            answeredFacts = emptyList(),
+            recentSent = emptyList(),
+        )
+        var lastViolations: List<VoiceLint.Violation> = emptyList()
+        var apiOk = 0
+
+        repeat(MAX_ATTEMPTS) { attempt ->
+            val p = if (attempt == 0 || lastViolations.isEmpty()) {
+                prompt
+            } else buildString {
+                append(prompt)
+                append("\n\n【上一版不合格，必须改】\n")
+                lastViolations.forEach { append("· ").append(it.label).append("\n") }
+                append("重写一条，不要重复上一版的说法。")
+            }
+
+            val r = Llm.ask(PromptStore.commentSystem(), p, maxTokens)
+            if (!r.ok) {
+                android.util.Log.w("SoulMate", "CommentWriter: 调用失败 ${r.error}")
+                return@repeat
+            }
+            apiOk++
+
+            var text = Llm.unwrap(r.text)
+            // 评论的格式修正比回复严：问号直接去掉（评论不该带问题）
+            if (!check(text)) text = autoFix(text)
+            if (text.isBlank()) return@repeat
+
+            val bad = VoiceLint.checkReply(text, lintCtx, strictStructure = false)
+            // strictStructure=false 时命中的全是硬性规则（见上面注释），所以「空即通过」
+            if (bad.isEmpty()) return text
+
+            lastViolations = bad
+            android.util.Log.i(
+                "SoulMate",
+                "CommentWriter: 第 ${attempt + 1} 版不合格（" +
+                    bad.joinToString("；") { it.id + ":" + it.label } + "）原文「${text.take(24)}」"
+            )
+        }
+
+        if (apiOk == 0) {
+            android.util.Log.w("SoulMate", "CommentWriter: 未发送：模型接口没调通，这条评论不发")
+            return null
+        }
+        android.util.Log.w(
+            "SoulMate",
+            "CommentWriter: 未发送：连续 $MAX_ATTEMPTS 次都有硬性违规 " +
+                "（${lastViolations.joinToString("；") { it.id }}）"
+        )
+        return null
+    }
 
     /**
      * 修正格式问题。
      *
      * 模型经常写「确实。」「太真实了！」这种带标点的，
      * 或者偶尔写长成小作文。格式问题不该整条丢掉，修一下还能用。
+     *
+     * ★ 2026-11-28：截断阈值从 16 改成 [VoiceLint.MAX_LEN_COMMENT]（20），
+     *   和 `check()` / lint 的 R2 保持一致。原来三处各写一个数（16/18/20），
+     *   改一处另两处就对不上。
      */
     fun autoFix(text: String): String {
         var t = text.trim()
@@ -96,8 +174,8 @@ object CommentWriter {
             .replace("\n", " ").trim()
         // 评论不该带问号：句尾问号直接去掉（内容本身留着）
         t = t.replace("？", "").replace("?", "").trim()
-        if (t.length > 16) {
-            val cut = t.take(16)
+        if (t.length > VoiceLint.MAX_LEN_COMMENT) {
+            val cut = t.take(VoiceLint.MAX_LEN_COMMENT)
             t = cut.substringBeforeLast(' ').ifBlank { cut }
         }
         return t.replace(Regex("""\s{2,}"""), " ").trim()
@@ -105,18 +183,30 @@ object CommentWriter {
 
     /**
      * 校验。规则比私聊开场白更严（评论是公开的，写崩了很丢人）。
+     *
+     * 只管「能不能拿去发」这一层的格式；
+     * 风格判定（复述/书面语/共情套话/熟人词…）全部在 [VoiceLint]，
+     * 由 [generateWith] 调用。
      */
     fun check(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty()) return false
-        if (t.length > 16) return false
+        if (t.length > VoiceLint.MAX_LEN_COMMENT) return false
         if (t.contains("。") || t.contains("！") || t.contains("!")) return false
         if (t.contains("？") || t.contains("?")) return false
         // 明显的非人类输出
         if (t.startsWith("{") || t.contains("\"text\"")) return false
         if (t.startsWith("评论：") || t.startsWith("回复：")) return false
-        // 廉价的通用评论
-        val banned = listOf("小姐姐", "美女", "你好", "在吗", "私聊")
+        // 廉价的通用评论 / 一开口就搭讪的
+        //
+        // ★ 2026-11-27（Q3）在原来的「小姐姐/美女/你好/在吗/私聊」后面补了
+        //   「认识」「交个朋友」「小纸条」：青藤的评论区更"正经"，
+        //   「能认识一下吗」这种半句就出戏，而且青藤底部还有个「小纸条」按钮，
+        //   评论里出现这个词会让人以为在引导私信。
+        val banned = listOf(
+            "小姐姐", "美女", "你好", "在吗", "私聊",
+            "认识", "交个朋友", "小纸条",
+        )
         if (banned.any { t.contains(it) }) return false
         return true
     }

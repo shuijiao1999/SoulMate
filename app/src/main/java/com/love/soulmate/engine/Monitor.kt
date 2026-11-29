@@ -53,6 +53,15 @@ object Monitor {
     /** 没变化时最多这么多次连续空转就降频（省电） */
     private const val IDLE_BACKOFF_AFTER = 20  // 20 * 30s = 10 分钟后开始降频
     private const val IDLE_POLL_MS = 120_000L  // 降频后 2 分钟一次
+    /**
+     * 探不到数据变化信号时的轮次间隔。
+     *
+     * 实测（2026-11-27，Redmi）：目标应用私有目录读不了 → mtime 恒为 -1 →
+     * hasNewData() 恒为 true。若还按「检测到变化就跑」，监控会每 2-3 分钟
+     * 一轮彻夜连轴（实测一晚）。探不到信号时改成 10 分钟一轮：
+     * 消息最多延迟 10 分钟被处理，换来账号不再被高频操作。
+     */
+    private const val UNAVAILABLE_ROUND_GAP_MS = 10 * 60_000L
 
     @Volatile
     private var stopRequested = false
@@ -73,7 +82,6 @@ object Monitor {
      *
      * @param ctx        应用 context
      * @param features   功能开关（只跑勾上的）
-     * @param dryRun     演练模式（不发真消息）
      * @param onRound    每一轮的执行体 —— 由 MainActivity 注入，
      *                   内部调用 Orchestrator.runOnce()
      * @param onLog      日志回调（更新界面）
@@ -81,7 +89,6 @@ object Monitor {
     fun start(
         ctx: Context,
         features: Features,
-        dryRun: Boolean,
         onRound: (force: Boolean) -> Int,
         onLog: (String, String) -> Unit,
         onState: (running: Boolean, text: String) -> Unit,
@@ -139,10 +146,27 @@ object Monitor {
 
                     // 两轮之间至少隔 MIN_ROUND_GAP_MS（除非第一次）
                     val sinceLast = System.currentTimeMillis() - lastRoundAt
-                    if (lastRoundAt > 0 && sinceLast < MIN_ROUND_GAP_MS) {
-                        val wait = MIN_ROUND_GAP_MS - sinceLast
-                        onLog("  距上轮仅 ${sinceLast / 1000}s，等 ${wait / 1000}s", "info")
-                        Thread.sleep(wait)
+                    // 探不到信号时（Redmi 上 mtime 读不了，hasNewData 恒为 true）
+                    // 不能按最小间隔连轴跑，改用 10 分钟节奏
+                    val minGap = if (com.love.soulmate.soul.DirtyCheck.signalAvailable()) {
+                        MIN_ROUND_GAP_MS
+                    } else {
+                        UNAVAILABLE_ROUND_GAP_MS
+                    }
+                    if (lastRoundAt > 0 && sinceLast < minGap) {
+                        val wait = minGap - sinceLast
+                        onLog(
+                            "  距上轮仅 ${sinceLast / 1000}s" +
+                                    (if (!com.love.soulmate.soul.DirtyCheck.signalAvailable())
+                                        "（信号不可读，改 10 分钟一轮）" else "") +
+                                    "，等 ${wait / 1000}s",
+                            "info"
+                        )
+                        var waited = 0L
+                        while (waited < wait && !stopRequested) {
+                            Thread.sleep(1_000)
+                            waited += 1_000
+                        }
                         if (stopRequested) break
                     }
 

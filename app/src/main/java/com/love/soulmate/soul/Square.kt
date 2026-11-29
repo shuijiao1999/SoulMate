@@ -1,6 +1,7 @@
 package com.love.soulmate.soul
 
 import com.love.soulmate.core.Screen
+import com.love.soulmate.core.StopSignal
 import com.love.soulmate.core.Ui
 import com.love.soulmate.core.UiNode
 
@@ -273,7 +274,22 @@ object Square {
         //
         // 首轮会慢一点（进两次），但这是唯一可靠的路。
 
-        Ui.tap(post.chatX, post.chatY)
+        // ★ 点之前先核实坐标（2026-11-27 加）
+        //
+        // post 里的坐标是这一屏刚读出来时的。从读帖到点私聊之间，
+        // 可能处理过奇遇铃、上一个帖子，或者列表自己刷新了 —— 位置一变，
+        // 这一下「私聊」就点在别的东西上了。
+        // 实测事故：点到了帖子里的话题「#我的面基经历」，直接进了发帖页，
+        // 后面连续「回不到广场」，整段同城私聊 0/3。
+        //
+        // 所以：重新读一遍当前屏的帖子，用此刻的位置点；
+        // 这条帖子已经不在屏上了就不点。
+        val live = readPosts().firstOrNull { it.name == post.name }
+        if (live == null) {
+            android.util.Log.w("SoulMate", "Square:「${post.name}」的帖子不在当前屏了，不盲点私聊")
+            return false
+        }
+        Ui.tap(live.chatX, live.chatY)
         Thread.sleep(3500)
 
         // ① 处理可能出现的各种弹窗（卡片提示 / 送花墙）
@@ -384,11 +400,17 @@ object Square {
      * @return 是否成功回到能读到帖子的广场页
      */
     fun forceBackToSquare(): Boolean {
-        // ① 有卡片弹窗先点掉
+        // ⓪ 发帖页先安全退出（2026-11-27：私聊按钮点偏会进到这一页）
+        if (!SoulBot.exitPublishPageIfAny()) return false
+
+        // ① 有卡片弹窗先点掉。
+        //    发帖页上的任何按钮都不点 —— 它的「确认」可能就是发布。
         for (i in 0 until 3) {
             val ns = Ui.snap()
+            if (ns.any { it.rid == "c_cb_publish_btn" }) break
             val confirm = ns.firstOrNull { it.rid == "iv_confirm" }
             if (confirm == null) break
+            android.util.Log.w("SoulMate", "Square: 回广场途中点掉一个确认按钮")
             Ui.tap(confirm.cx, confirm.cy)
             Thread.sleep(1500)
         }
@@ -429,7 +451,7 @@ object Square {
 
     private fun throwIfStop() {
         if (SoulBot.stopCheck?.invoke() == true) {
-            throw com.love.soulmate.engine.Orchestrator.StopSignal()
+            throw StopSignal()
         }
     }
 }

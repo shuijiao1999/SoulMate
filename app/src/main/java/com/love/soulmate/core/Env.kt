@@ -31,6 +31,34 @@ object Env {
 
     fun desc(): String = "$brand $model (Android $sdkInt)"
 
+    /**
+     * 锁定竖屏（2026-11-27 用户反馈：「每次无线联调之后手机有可能就会横屏」）。
+     *
+     * ── 为什么会横 ──
+     *   两台设备的「自动旋转」都是开着的，手机稍微侧一下，支持横屏的页面就转过去；
+     *   而所有坐标（帖子行、评论按钮、输入框）都是按竖屏量出来的，一横全部失效。
+     *
+     * ── 怎么锁 ──
+     *   `accelerometer_rotation=0` + `user_rotation=0` = 锁定 0°。
+     *   这个设置**持久**（重启不丢），用 shell 就能改，不用在手机上点。
+     *   每轮开始前调一次：万一有人手动又把自动旋转打开了，下一轮就被纠正回来。
+     *
+     * @return 是否本来就是竖屏（false = 刚纠正过）
+     */
+    fun ensurePortrait(): Boolean {
+        return try {
+            val auto = Shell.exec("settings get system accelerometer_rotation").trim()
+            val rot = Shell.exec("settings get system user_rotation").trim()
+            if (auto == "0" && (rot == "0" || rot == "null")) return true
+            Shell.run("settings put system accelerometer_rotation 0")
+            Shell.run("settings put system user_rotation 0")
+            android.util.Log.w("SoulMate", "Env.ensurePortrait: 检测到自动旋转开/非竖屏（auto=$auto rot=$rot），已锁定竖屏")
+            false
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
     // ---------- u2 server ----------
 
     /**

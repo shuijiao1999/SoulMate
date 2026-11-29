@@ -61,4 +61,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.json:json:20240303")
+
+    // 纯 JVM 单元测试（不连手机、不请求模型）：只测纯函数，见 app/src/test/java
+    testImplementation("junit:junit:4.13.2")
 }

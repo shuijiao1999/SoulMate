@@ -122,6 +122,15 @@ object DirtyCheck {
      * @return true = 数据有变化（可能有新消息）；探不到状态时**返回 true**
      *         （宁可多扫一次，也不要漏消息）
      */
+    /**
+     * 数据变化信号「现在是否可读」。
+     *
+     * 实测（2026-11-27，Redmi）：shell/Shizuku 读不了 目标应用的私有目录
+     * （/data/data 全部 Permission denied），currentMtime() 恒为 -1，
+     * hasNewData() 于是恒为 true —— 常驻监控会彻夜连轴跑轮。
+     * 监控层用这个方法区分「真的有变化」和「探不到信号」，后者改用慢节奏。
+     */
+    fun signalAvailable(): Boolean = currentMtime() > 0
     fun hasNewData(ctx: android.content.Context): Boolean {
         val now = currentMtime()
         if (now < 0) return true          // 读不到 → 保守起见照常扫

@@ -18,6 +18,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -61,21 +63,35 @@ class MainActivity : ComponentActivity() {
     private fun loadPlatforms() {
         val sp = getSharedPreferences("platforms", MODE_PRIVATE)
         val saved = sp.getStringSet("enabled", null)
-        // 过滤掉未实现的平台（历史配置里可能残留青藤/牵手等）
+        // 过滤掉未实现的平台（历史配置里可能残留牵手/探探等）
         val cleaned = if (saved.isNullOrEmpty()) {
             Platform.defaultSelected()
         } else {
             Platform.sanitize(saved)
         }
-        selectedPlatforms = cleaned
-        // 如果清理过，把干净的结果写回，避免下次再带着脏数据
-        if (cleaned != saved) {
-            sp.edit().putStringSet("enabled", cleaned).apply()
-        }
-
         // 恢复功能开关
+        //
+        // ★ 顺序要求：先 load features，再做迁移判定 —— 判定要读 ivy* 三个开关。
         features = Features.load(this)
         orch.features = features
+
+        // ★ 青藤迁移护航（2026-11-29）：
+        //   青藤卡片以前是 implemented=false，老用户**不可能**在平台上勾过它
+        //   （勾了也会被 sanitize 剔掉）。但同一批用户可能早就把
+        //   「村口评论 / 清理喜欢 / 私信 dry-run」勾开了。
+        //   卡片放行后如果什么都不做，这些配置会因为「平台没勾」而静默停跑 ——
+        //   用户看到的是「升级之后青藤不动了」，非常难查。
+        //   所以：只要开着任一青藤开关，就把它补进已勾选平台并写回。
+        val withIvy = if (Features.needsIvyMigration(features, cleaned)) {
+            cleaned + Platform.QINGTENG.id
+        } else {
+            cleaned
+        }
+        selectedPlatforms = withIvy
+        // 如果清理/迁移过，把结果写回，避免下次再带着脏数据
+        if (withIvy != saved) {
+            sp.edit().putStringSet("enabled", withIvy).apply()
+        }
     }
 
     /**
@@ -102,14 +118,19 @@ class MainActivity : ComponentActivity() {
      *   2. 起悬浮停止球
      *   3. 进入 Monitor 循环（每 30 秒查一次数据库 mtime）
      */
-    private fun startMonitor() {
+    private fun startMonitor(fromLaunch: Boolean = false): Boolean {
         if (!features.any) {
             toast("至少勾一个功能")
-            return
+            return false
         }
         if (Monitor.isRunning()) {
-            toast("监控已在运行")
-            return
+            return true        // 已在跑就算成功（自动启动时不想 toast 刷屏）
+        }
+        // Shizuku 没就绪时监控只能空转（查不了数据变化），先不启动；
+        // 授权成功后 binderListener 会自动接上。
+        if (!Shell.isShizukuAvailable() || !Shell.hasPermission()) {
+            addLog("Shizuku 没就绪，常驻监控先不启动（授权后会自动接上）", "warn")
+            return false
         }
 
         // 前台服务保活
@@ -122,14 +143,15 @@ class MainActivity : ComponentActivity() {
         } catch (_: Throwable) {
         }
 
-        orch.moveToBack?.invoke()
+        // 自动启动（打开 App 时）不把 App 切到后台 —— 用户可能只是想看一眼；
+        // 每轮真正开始跑的时候 runOnce 自己会切。
+        if (!fromLaunch) orch.moveToBack?.invoke()
 
         addLog("🔭 启动常驻监控 · 功能：${features.summary()}", "info")
 
         Monitor.start(
             ctx = applicationContext,
             features = features,
-            dryRun = false,
             onRound = { force ->
                 // 跑一轮和「立即检查」完全一样，只是由监控触发
                 //
@@ -139,7 +161,7 @@ class MainActivity : ComponentActivity() {
                 //   实际是累计值不变。改成记录前后差值。
                 val before = orch.state.value.sentThisHour
                 orch.forceScan = force
-                orch.runOnce(dryRun = false)
+                orch.runOnce()
                 val after = orch.state.value.sentThisHour
                 (after - before).coerceAtLeast(0)
             },
@@ -156,6 +178,7 @@ class MainActivity : ComponentActivity() {
                 }
             },
         )
+        return true
     }
 
     private fun stopMonitor() {
@@ -189,10 +212,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun togglePlatform(id: String) {
-        // 未实现的平台禁止勾选
+        // 只有「尚未接入」的平台禁止勾选。
+        //
+        // ★ 2026-11-29：文案改通用 —— 青藤放行（implemented=true）之后这里
+        //   对它已经不会触发了，但牵手 / 探探 / 她说 / 陌陌还是 false，
+        //   仍然会走到这条分支。
         val p = Platform.byId(id)
         if (p == null || !p.implemented) {
-            toast("${p?.label ?: id} 尚未接入，暂不可选")
+            toast("${p?.label ?: id} 还没接，暂时选不了")
             return
         }
 
@@ -217,6 +244,17 @@ class MainActivity : ComponentActivity() {
 
     private val binderListener = Shizuku.OnBinderReceivedListener {
         shizukuOk = Shell.hasPermission()
+        // 勾选了「常驻监控」但之前因 Shizuku 没就绪没启动的，这里自动接上。
+        //
+        // ★ 2026-11-28：这里也要过 autoStartOnLaunch 守卫。
+        //   它虽然是「补启」，但触发时机是**打开 App 后 Shizuku 才就绪**，
+        //   对用户来说和「一启动就自己跑起来」没有区别（平板实测就是这么被拉起来的）。
+        //   守卫只看「启动时要不要自动跑」，不看「是不是第一次尝试」。
+        if (shizukuOk && ::orch.isInitialized &&
+            Features.shouldAutoStartMonitor(features) && !Monitor.isRunning()
+        ) {
+            startMonitor(fromLaunch = true)
+        }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
@@ -245,6 +283,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // 错误上传：把最近的运行日志带上（ErrorUploader 不反向依赖 engine 层）
+        com.love.soulmate.core.ErrorUploader.logTailProvider = {
+            try {
+                orch.logs.value.takeLast(50).joinToString("\n") { "[${it.level}] ${it.text}" }
+            } catch (_: Throwable) {
+                ""
+            }
+        }
         cfg = LlmConfig.load(this)
         Llm.config = cfg
         Llm.visionConfig = Llm.VisionConfig.load(this)
@@ -255,6 +301,16 @@ class MainActivity : ComponentActivity() {
         Shizuku.addBinderReceivedListenerSticky(binderListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
         shizukuOk = Shell.hasPermission()
+
+        // ★ 常驻监控自动启动（2026-11-27 改成勾选框，不需要手动点「开启」）
+        //
+        // ★ 2026-11-28：加了 autoStartOnLaunch 守卫（默认关）。
+        //   原来只判 features.monitor，而 monitor 默认 true →
+        //   打开 App 就直接开跑，用户连设置都没看到，Soul 就被拉前台、青藤就被截图了。
+        //   现在默认只显示主界面，要跑由用户在面板上手动点「开始」。
+        if (Features.shouldAutoStartMonitor(features)) {
+            startMonitor(fromLaunch = true)
+        }
 
         // 悬浮窗权限（用户可能随时去系统设置里改，所以每次回来都重查）
         floatOk = FloatStop.canShow(this)
@@ -280,6 +336,58 @@ class MainActivity : ComponentActivity() {
             ) {
                 val state by orch.state.collectAsState()
                 val logs by orch.logs.collectAsState()
+                // ★ 账号切换对话框（2026-11-27）
+                switchDialog?.let { list ->
+                    val cur = orch.state.value.account
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { if (!switching) switchDialog = null },
+                        confirmButton = {},
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = { switchDialog = null },
+                                enabled = !switching,
+                            ) { androidx.compose.material3.Text("取消", color = Dim) }
+                        },
+                        title = {
+                            androidx.compose.material3.Text(
+                                if (switching) "正在切换…" else "切换账号",
+                                color = Color.White,
+                            )
+                        },
+                        text = {
+                            androidx.compose.foundation.layout.Column {
+                              list.forEach { acc ->
+                                    val isCur = acc.nickname == cur || acc.selected
+                                    androidx.compose.foundation.layout.Row(
+                                        modifier = Modifier.fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isCur) Accent.copy(alpha = 0.12f) else Color.Transparent)
+                                            .clickable(enabled = !switching && !isCur) { doSwitchTo(acc) }
+                                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        androidx.compose.material3.Text(
+                                            acc.nickname,
+                                            color = if (isCur) Accent2 else Color.White,
+                                            fontSize = 15.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (isCur) {
+                                            androidx.compose.material3.Text("当前", color = Dim, fontSize = 11.sp)
+                                        } else {
+                                            androidx.compose.material3.Text("切换", color = Accent, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                androidx.compose.material3.Text(
+                                    "列表来自目标应用「切换账号」页。要加账号请在目标应用里点「添加账号」。",
+                                    color = Dim, fontSize = 10.sp,
+                                )
+                            }
+                        },
+                    )
+                }
 
                 if (showSettings) {
                     SettingsScreen(
@@ -313,8 +421,7 @@ class MainActivity : ComponentActivity() {
                         logs = logs,
                         shizukuOk = shizukuOk,
                         onRequestShizuku = { requestShizuku() },
-                        onRun = { runCheck(dry = false) },
-                        onDryRun = { runCheck(dry = true) },
+                        onRun = { runCheck() },
                         onStop = { stopRun() },
                         onOpenSettings = { showSettings = true },
                         onSwitchAccount = { switchAccount() },
@@ -322,17 +429,19 @@ class MainActivity : ComponentActivity() {
                         onTogglePlatform = { togglePlatform(it) },
                         features = features,
                         onFeaturesChange = {
+                            val wasMonitor = features.monitor
                             features = it
                             orch.features = it
                             Features.save(this@MainActivity, it)
+                            // 常驻监控：勾选 / 取消立即生效，不用重启 App
+                            if (it.monitor != wasMonitor) {
+                                if (it.monitor) startMonitor() else stopMonitor()
+                            }
                         },
                         floatOk = floatOk,
                         onRequestFloat = {
                             FloatStop.requestPermission(this@MainActivity)
                         },
-                        monitoring = Monitor.isRunning(),
-                        onStartMonitor = { startMonitor() },
-                        onStopMonitor = { stopMonitor() },
                     )
                 }
             }
@@ -413,8 +522,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runCheck(dry: Boolean) {
-        val tag = if (dry) "演练" else "检查"
+    private fun runCheck() {
+        val tag = "检查"
         lifecycleScope.launch {
             val perm = withContext(Dispatchers.IO) { Shell.hasPermission() }
             if (!perm) {
@@ -472,7 +581,7 @@ class MainActivity : ComponentActivity() {
             }
 
             try {
-                withContext(Dispatchers.IO) { orch.runOnce(dry) }
+                withContext(Dispatchers.IO) { orch.runOnce() }
             } finally {
                 // 收尾：隐藏悬浮按钮 + 停前台服务
                 try {
@@ -488,42 +597,112 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 切换账号对话框的状态 */
+    private var switchDialog by mutableStateOf<List<com.love.soulmate.soul.SoulAccount>?>(null)
+    private var switching by mutableStateOf(false)
+
     /**
-     * 切换账号。
+     * 点「切换账号」那一刻监控**是不是真的在跑**（2026-11-28 新增）。
      *
-     * 不自建登录体系 —— 直接打开 目标应用自己的「设置 → 切换账号」，
-     * 用户在 目标应用里切完，回来点「立即检查」App 会自动识别新账号，
-     * 并按新账号分区加载数据。
+     * ── 为什么需要这个字段 ──
+     * 切账号前会把正在跑的监控停掉，切完再恢复。原来恢复的判据是
+     * [Features.monitor]（功能开不开），不是「刚才有没有在跑」。于是
+     * 监控没在跑时切个账号，反而会**顺手把它拉起来** —— 加了
+     * [Features.autoStartOnLaunch] 守卫之后这种情况会变多。
+     * 现在改成记录「切之前真的在跑」：恢复的是用户本来就在跑的那一轮监控，
+     * 属于继续，不是绕过启动守卫。
+     */
+    private var monitorWasRunningBeforeSwitch = false
+
+    /**
+     * 切换账号（一键，2026-11-27 重做）。
+     *
+     * 原来：只是打开 目标应用 的切换页让用户手动切，切完还要回来点「立即检查」。
+     * 现在：读 目标应用 原生切换页里的账号列表 → 弹窗列出 → 点一下即切 →
+     *       读回昵称校验 → 数据按新账号分区自动生效 → 监控自动恢复。
+     *
+     * 安全：
+     *   · 运行中不切（先停监控，等本轮结束）
+     *   · 绝不碰切换页的「管理」（里面有删除账号）
+     *   · 切完必须读到目标昵称才算成功，否则报警
      */
     private fun switchAccount() {
+        if (state_running()) {
+            toast("正在运行，先停止再切换")
+            return
+        }
         lifecycleScope.launch {
-            orch.logExternal("正在打开目标应用的切换账号页面...")
+            switching = true
+            orch.logExternal("正在读取目标应用里的账号列表…")
+            val wasMonitor = features.monitor && Monitor.isRunning()
+            // ★ 记录「切之前真的在跑」：切完恢复的是这一轮，而不是「功能开着就顺手拉起来」
+            monitorWasRunningBeforeSwitch = wasMonitor
+            if (wasMonitor) {
+                Monitor.stop(this@MainActivity)
+                orch.requestStop()
+            }
             moveTaskToBack(true)
             kotlinx.coroutines.delay(800)
 
-            val ok = withContext(Dispatchers.IO) {
-                com.love.soulmate.soul.Account.openSwitchAccount()
+            val list = withContext(Dispatchers.IO) {
+                com.love.soulmate.soul.Account.readSoulAccounts()
             }
-
             withContext(Dispatchers.Main) {
                 try {
-                    startActivity(
-                        android.content.Intent(this@MainActivity, MainActivity::class.java)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                    )
+                    startActivity(android.content.Intent(this@MainActivity, MainActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
                 } catch (_: Throwable) {
                 }
             }
+            switching = false
+            if (list.isNullOrEmpty()) {
+                orch.logExternal("没读到账号列表，改为直接打开切换页", "warn")
+                // 退路：老办法，打开页面让用户手动切
+                withContext(Dispatchers.IO) {
+                    moveTaskToBack(true)
+                    kotlinx.coroutines.delay(800)
+                    com.love.soulmate.soul.Account.openSwitchAccount()
+                }
+                toast("请在目标应用里手动切换")
+                return@launch
+            }
+            orch.logExternal("读到 ${list.size} 个账号：${list.joinToString { it.nickname }}", "info")
+            switchDialog = list
+        }
+    }
 
+    /** 用户在对话框里选了某个账号 */
+    private fun doSwitchTo(acc: com.love.soulmate.soul.SoulAccount) {
+        switchDialog = null
+        // ★ 2026-11-28：恢复判据从 features.monitor（功能开不开）改成「切之前真的在跑」。
+        //   否则「监控没开时切个账号」会把监控顺手拉起来 —— 那等于绕过了启动守卫。
+        val wasMonitor = monitorWasRunningBeforeSwitch
+        lifecycleScope.launch {
+            switching = true
+            orch.logExternal("正在切换到「${acc.nickname}」…")
+            val ok = withContext(Dispatchers.IO) {
+                com.love.soulmate.soul.Account.switchTo(acc.nickname)
+            }
+            switching = false
             if (ok) {
-                orch.logExternal("已打开切换账号页，切完回来点「立即检查」即可识别", "info")
-                toast("在目标应用里切换账号，切完回来点「立即检查」")
+                orch.logExternal("✓ 已切换到「${acc.nickname}」，数据按这个账号分区", "sent")
+                toast("已切换到 ${acc.nickname}")
+                // 触发一次重新识别 + 恢复监控。
+                // 这里**不受** autoStartOnLaunch 守卫：切之前监控本来就在跑，
+                // 这是把用户已经开着的监控接回去，不是「启动时自动跑」。
+                if (wasMonitor) startMonitor(fromLaunch = true)
             } else {
-                orch.logExternal("没自动找到切换入口，请手动：自己 → 设置 → 切换账号", "warn")
-                toast("请手动：目标应用 → 设置 → 切换账号")
+                orch.logExternal("切换到「${acc.nickname}」失败（读回的昵称对不上）", "error")
+                toast("切换失败，请手动切")
+                com.love.soulmate.core.ErrorUploader.report(
+                    this@MainActivity, 2, "账号切换失败",
+                    "目标「${acc.nickname}」，读回的昵称不一致",
+                )
             }
         }
     }
+
+    private fun state_running(): Boolean = orch.state.value.running
 
     private fun testLlm() {
         lifecycleScope.launch {

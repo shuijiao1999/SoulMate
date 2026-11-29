@@ -1,6 +1,7 @@
 package com.love.soulmate.soul
 
 import com.love.soulmate.core.Screen
+import com.love.soulmate.core.StopSignal
 import com.love.soulmate.core.Ui
 import com.love.soulmate.core.UiNode
 
@@ -220,7 +221,7 @@ object SquareComment {
             }
 
             Result(false, "not_sent:${left.take(20)}")
-        } catch (s: com.love.soulmate.engine.Orchestrator.StopSignal) {
+        } catch (s: StopSignal) {
             throw s
         } catch (t: Throwable) {
             android.util.Log.w("SoulMate", "SquareComment: 异常 ${t.javaClass.simpleName} ${t.message}")
@@ -262,7 +263,7 @@ object SquareComment {
         android.util.Log.w("SoulMate", "SquareComment: 常规返回失败，走 forceBackToSquare")
         return try {
             Square.forceBackToSquare()
-        } catch (s: com.love.soulmate.engine.Orchestrator.StopSignal) {
+        } catch (s: StopSignal) {
             throw s
         } catch (t: Throwable) {
             false
@@ -566,7 +567,7 @@ object SquareComment {
 
     private fun throwIfStop() {
         if (SoulBot.stopCheck?.invoke() == true) {
-            throw com.love.soulmate.engine.Orchestrator.StopSignal()
+            throw StopSignal()
         }
     }
 }

@@ -54,14 +54,73 @@ object Screen {
         density = 0f
     }
 
+    /**
+     * 从 `wm size` 的原始输出里解析出**真实坐标空间**的宽高（★ F1）。
+     *
+     * 优先级：`Override size` > `Physical size` > 输出里第一个 `宽x高`。
+     *
+     * ── 为什么 Override 优先 ──
+     *   u2 dump / 截图 / `input tap` 全在 Override 空间里跑。平板实测：
+     *     Physical size: 1600x2560
+     *     Override size: 1080x2400
+     *   原来取第一个匹配拿到 1600x2560，于是 px()/py() 算出来的坐标
+     *   和真实屏幕差 1.2~1.5 倍，点出来的位置全在别的元素上。
+     *
+     * ── 其它约定 ──
+     *   · **同一标签出现多次取最后一个**：真机上后打的覆盖先打的。
+     *   · 只认带标签的行；整份输出都没有标签时才退回「第一个 宽x高」
+     *     （老 ROM / 某些定制 ROM 只打裸尺寸）。
+     *   · 宽高必须是正数，`0x0` 当没读到。
+     *   · 行尾 `\r`（adb 在 Windows 上的常见产物）、多余空格都容错。
+     *
+     * @return (宽, 高)；读不到返回 null
+     */
+    internal fun parseWmSize(output: String): Pair<Int, Int>? {
+        if (output.isBlank()) return null
+
+        val lines = output.split('\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
+
+        /** 一行里第一个「宽x高」；可以是 `wxh` 也可以是被空格隔开的 */
+        fun sizeIn(line: String): Pair<Int, Int>? {
+            val m = Regex("(\\d+)\\s*x\\s*(\\d+)").find(line) ?: return null
+            val a = m.groupValues[1].toIntOrNull() ?: return null
+            val b = m.groupValues[2].toIntOrNull() ?: return null
+            return if (a > 0 && b > 0) a to b else null
+        }
+
+        // ① Override size（最后一个）
+        lines.lastOrNull { it.contains("Override size", ignoreCase = true) }
+            ?.let { sizeIn(it) }?.let { return it }
+
+        // ② Physical size
+        lines.lastOrNull { it.contains("Physical size", ignoreCase = true) }
+            ?.let { sizeIn(it) }?.let { return it }
+
+        // ③ 没有标签：退回整份输出里第一个尺寸
+        for (l in lines) sizeIn(l)?.let { return it }
+
+        return null
+    }
+
     private fun measure() {
-        // wm size 输出：Physical size: 1600x2560
+        // wm size 输出（★ F1，2026-11-28 平板实测）：
+        //
+        //   Physical size: 1600x2560     ← 面板物理像素
+        //   Override size: 1080x2400     ← App 实际拿到的逻辑像素
+        //
+        // 为什么必须优先 Override：
+        //   u2 dump、截图、input tap 用的都是**逻辑坐标空间**（1080x2400）。
+        //   原来取「第一个」匹配 = Physical，平板上前者 x 轴放大 1.48×、
+        //   y 轴 1.07×，所有 px()/py() 坐标全部点偏（点偏比找不到更危险：
+        //   找不到只是跳过，点偏会点到别人的帖子）。
+        //
+        // 解析走纯函数 [parseWmSize]，方便 JVM 直接测。
         try {
             val out = Shell.exec("wm size")
-            val m = Regex("(\\d+)x(\\d+)").find(out)
-            if (m != null) {
-                w = m.groupValues[1].toInt()
-                h = m.groupValues[2].toInt()
+            val size = parseWmSize(out)
+            if (size != null) {
+                w = size.first
+                h = size.second
             }
         } catch (_: Throwable) {
         }

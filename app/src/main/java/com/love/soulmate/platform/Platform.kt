@@ -28,14 +28,33 @@ enum class Platform(
     QINGTENG(
         id = "qingteng",
         label = "青藤之恋",
-        pkg = "com.qingteng.app",
-        implemented = false,
-        note = "预留：只评论不私聊",
+        // ★ 2026-11-28 核对真机包名：青藤的 Activity 全是 `com.wepie.ivy.*`
+        //   （`com.wepie.ivy.like.mylike.MyLikeActivityV2` 等）。原来的
+        //   `com.qingteng.app` 是凭空猜的，按包名判断前台 / 按包名过滤节点时全部落空。
+        pkg = "com.wepie.ivy",
+        /**
+         * ★ 2026-11-29 放行（原来是 false）。
+         *
+         * ── 为什么现在能开 ──
+         *   三个青藤阶段（村口评论 / 清理喜欢 / 私信 dry-run）都已落地并有独立开关，
+         *   界面也拆出了「青藤之恋 · 功能配置」这张独立面板（方案 B）。
+         *   再挂着 `implemented=false` 就变成「功能有了、卡片却点不开」。
+         *
+         * ── 注意 ──
+         *   它**不进** [driverOf]：IvyBot 刻意不实现 ChatPlatform（青藤没有
+         *   「读会话 → 生成 → 发送」这条通用链路，三个阶段都是独立导航）。
+         *   所以 Orchestrator 的平台循环里给青藤单独 `continue`，
+         *   阶段入口靠 `ivyPlatformEnabled()` 判断平台勾没勾。
+         */
+        implemented = true,
+        note = "已支持：村口评论 / 清理喜欢 / 私信 dry-run",
     ),
     QIANSHOU(
         id = "qianshou",
         label = "牵手",
-        pkg = "com.qianshou.app",
+        // ★ 2026-11-28：牵手实际包名是 `com.tantan.x`（探探团队的产品），
+        //   原值 `com.qianshou.app` 是错的。
+        pkg = "com.tantan.x",
         implemented = false,
         note = "预留",
     ),
@@ -43,8 +62,8 @@ enum class Platform(
         id = "xiaohongshu",
         label = "小红书",
         pkg = "com.xingin.xhs",
-        implemented = false,
-        note = "预留：未互关私信受限",
+        implemented = true,
+        note = "已支持：读消息 / 自动回复（未互关每天1条）",
     ),
     TANTAN(
         id = "tantan",
@@ -52,14 +71,41 @@ enum class Platform(
         pkg = "com.p1.mobile.putong",
         implemented = false,
         note = "预留",
+    ),
+    /**
+     * SheSay（她说）。
+     *
+     * ★ 2026-11-28 新增，`implemented = false`：
+     *   只登记包名，让「平台列表」里的名字和包名对得上；
+     *   `sanitize()` 会把未实现的剔掉，所以它**不会**在任何链路里被当成可运行平台。
+     */
+    SHESAY(
+        id = "shesay",
+        label = "她说",
+        pkg = "com.intelcupid.shesay",
+        implemented = false,
+        note = "预留",
+    ),
+    /** 陌陌。同上：只登记包名，未实现。 */
+    MOMO(
+        id = "momo",
+        label = "陌陌",
+        pkg = "com.immomo.momo",
+        implemented = false,
+        note = "预留",
     );
 
     companion object {
         fun byId(id: String): Platform? = entries.firstOrNull { it.id == id }
 
-        /** 默认只勾「已实现」的平台，未实现的一律不勾 */
-        fun defaultSelected(): Set<String> =
-            entries.filter { it.implemented }.map { it.id }.toSet()
+        /**
+         * 默认只勾 Soul。
+         *
+         * ★ 2026-11-27：小红书接进来之后不能再返回「所有已实现平台」——
+         *   那样一升级就会自动开始跑小红书（用户还没配限流、也没确认话术）。
+         *   小红书要用户在平台上手动勾选才跑。
+         */
+        fun defaultSelected(): Set<String> = setOf(SOUL.id)
 
         /** 过滤掉未实现的（历史配置里可能残留），保证跑起来不会卡 */
         fun sanitize(ids: Set<String>): Set<String> {
@@ -70,14 +116,16 @@ enum class Platform(
         /**
          * 拿这个平台的驱动实现。
          *
-         * ── 2026-11-24 说明 ──
-         * 原来这里返回 PlatformDriver（分叉分支的多平台抽象层），
-         * 但那条分支的方案没被采用 —— Orchestrator 直接调 目标应用Bot，
-         * 没有走 driver 抽象。所以 PlatformDriver.kt / 目标应用Driver.kt 已删除。
-         *
-         * 现在这个函数保留但返回 null，等真正接第二个平台时再按需实现。
+         * ── 2026-11-27 ──
+         * 现在真的返回 driver 了：Soul 和 小红书 都实现了 [ChatPlatform]，
+         * 通用回复循环只面对这个接口，不再直接写 `SoulBot.xxx` / `XhsBot.xxx`。
+         * 以后接青藤/牵手，实现 ChatPlatform 再在这里加一个分支即可。
          */
-        fun driverOf(id: String): Any? = null
+        fun driverOf(id: String): ChatPlatform? = when (byId(id)) {
+            SOUL -> com.love.soulmate.soul.SoulBot
+            XIAOHONGSHU -> com.love.soulmate.xhs.XhsBot
+            else -> null
+        }
 
         /** 所有「已实现」的平台（不再检查 driver，因为已弃用该抽象） */
         fun runnable(): List<Platform> = entries.filter { it.implemented }

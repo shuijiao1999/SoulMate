@@ -13,6 +13,47 @@ data class UiNode(
     val cls: String,
     val clickable: Boolean,
     val desc: String,
+    /**
+     * 节点属于哪个应用。
+     *
+     * ★ 2026-11-27 为什么要这个：
+     *   面板 dump 出来的是**整个屏幕**，本 App 的悬浮停止按钮
+     *   （「■ 停止」，在右边 x≈1098..1220）会混进别的 App 的节点里。
+     *   小红书的聊天页按 x1 判左右，那个悬浮按钮 x1 很大 → 被当成
+     *   「我发的消息」→ 整条会话最后一条永远算成「我发的」→ 永远不回。
+     *   有了包名就能在自己的 bot 里把这些外部节点滤掉。
+     */
+    val pkg: String = "",
+    /**
+     * 这个节点是不是被某一层**可点击容器**包住的子节点（自己不可点）。
+     *
+     * ★ 2026-11-27 为什么要有这个：
+     *   小红书的聊天页底部有一排快捷短语按钮（hello / 谢谢宝 / 呃 / 在干嘛 / 喜欢），
+     *   它们是 TextView、在消息区的最下面，和无障碍树里的真气泡长得一模一样。
+     *   靠文字内容列黑名单永远列不全，靠 y 坐标又会被「消息正好在底部」破坏。
+     *
+     * ★ 但**光有这一个字段区分不了**（实测，别被第一印象骗了）：
+     *   真消息气泡**也**被一层 clickable 容器包着（点气泡会弹回复/复制菜单）。
+     *   真正的差别是容器的**宽度**：
+     *     · 气泡的容器撑满整行（实测 860~1220px）
+     *     · 按钮的容器只有两百来像素
+     *   所以 XhsBot 是「inClickable && 容器宽 < 85% 屏宽」才判成按钮。
+     *   这里只负责把「有没有被包住」标出来，宽度的判断留给各平台自己定。
+     */
+    val inClickable: Boolean = false,
+    /**
+     * 无障碍树里的 `enabled` 属性（★ F4，2026-11-28）。
+     *
+     * ★ 为什么必须读这个属性：
+     *   青藤评论输入区的「发送」是 `rid=submit` 的 TextView，**空输入时 enabled=false**。
+     *   旧代码按文字找按钮、找到就点 —— 在 disabled 状态下点下去的是一次空放：
+     *   评论没发出去，读回验证也匹配不上，然后整条被记成 verify_failed，
+     *   看上去像「发了没生效」，实际是「压根没发」。
+     *
+     * 缺省 false（= 属性不存在当不可用）。宁可漏发一条，也不要在不可用的按钮上乱点：
+     * 漏发只丢一条评论，误点会把草稿/键盘状态搅乱，后面十几秒全废。
+     */
+    val enabled: Boolean = false,
 ) {
     val w get() = x2 - x1
     val h get() = y2 - y1
@@ -36,9 +77,29 @@ object Ui {
         // 优先 u2：目标应用列表页持续刷新，系统 dump 会卡在 idle 等待
         val viaU2 = U2.dump()
         if (viaU2.contains("<hierarchy")) return viaU2
-        Shell.exec("uiautomator dump /sdcard/_ui.xml >/dev/null 2>&1")
-        return Shell.exec("cat /sdcard/_ui.xml")
+        // ★ fallback 必须带 timeout：`uiautomator dump` 在页面持续刷新时会无限等 idle
+        //   （Android 16 实测卡了 4 分钟，整轮停在那儿）。
+        //   12 秒拿不到就当这次没读到，让调用方重试 —— 比死等强。
+        val t0 = System.currentTimeMillis()
+        // ★ 先删除旧文件，并用 && 保证只有删除成功后才 dump 和 cat；这样即使 timeout
+        //   不产出新文件，也绝不会把上一轮的页面树当成本轮结果返回。
+        val out = Shell.exec(
+            "rm -f /sdcard/_ui.xml && " +
+                "timeout 12 uiautomator dump /sdcard/_ui.xml >/dev/null 2>&1 && " +
+                "cat /sdcard/_ui.xml"
+        )
+        val valid = isValidFallbackHierarchy(out)
+        android.util.Log.w(
+            "SoulMate",
+            "Ui.dumpHierarchy: u2 没拿到，fallback 耗时 ${System.currentTimeMillis() - t0}ms，" +
+                "得到 ${out.length} chars，${if (valid) "可用" else "丢弃（空 / 无 hierarchy）"}"
+        )
+        return if (valid) out else ""
     }
+
+    /** 纯校验：fallback 输出须非空且包含层级根标记；失败时调用方必须重试，不可用旧树。 */
+    internal fun isValidFallbackHierarchy(xml: String): Boolean =
+        xml.isNotBlank() && xml.contains("<hierarchy") && xml.trimEnd().endsWith("</hierarchy>")
 
     fun parse(xml: String): List<UiNode> {
         if (xml.isBlank() || !xml.contains("<hierarchy")) return emptyList()
@@ -49,6 +110,28 @@ object Ui {
             val db = f.newDocumentBuilder()
             val doc = db.parse(InputSource(StringReader(xml)))
             val nodes = doc.getElementsByTagName("node")
+
+            // ★ 2026-11-27：先标出「可点击祖先」的矩形集合。
+            //
+            // 目的：帮各平台把**气泡文本**和**按钮上的文字**区分开。
+            // 小红书聊天页底部有一排快捷短语按钮（hello / 谢谢宝 / 呃 / 在干嘛 / 喜欢），
+            // 它们和真消息一样都是 TextView，光看 class 分不出来。
+            // 注意：真气泡也被 clickable 容器包着，所以这个标记单独不够用，
+            // 各平台要再结合容器宽度判断（见 UiNode.inClickable 的说明）。
+            val clickRects = ArrayList<IntArray>()
+            for (i in 0 until nodes.length) {
+                val e = nodes.item(i) as? Element ?: continue
+                if (e.getAttribute("clickable") != "true") continue
+                val cm = BOUNDS.matcher(e.getAttribute("bounds") ?: "")
+                if (!cm.find()) continue
+                clickRects.add(
+                    intArrayOf(
+                        cm.group(1).toInt(), cm.group(2).toInt(),
+                        cm.group(3).toInt(), cm.group(4).toInt()
+                    )
+                )
+            }
+
             for (i in 0 until nodes.length) {
                 val e = nodes.item(i) as? Element ?: continue
                 val b = e.getAttribute("bounds") ?: ""
@@ -58,14 +141,23 @@ object Ui {
                 val y1 = m.group(2).toInt()
                 val x2 = m.group(3).toInt()
                 val y2 = m.group(4).toInt()
+                val clickable = e.getAttribute("clickable") == "true"
+                // 自己可点不算；要有别的可点容器恰好包住它才算
+                val inClickable = !clickable && clickRects.any {
+                    it[0] <= x1 && it[1] <= y1 && it[2] >= x2 && it[3] >= y2 &&
+                        !(it[0] == x1 && it[1] == y1 && it[2] == x2 && it[3] == y2)
+                }
                 out.add(
                     UiNode(
                         x1 = x1, y1 = y1, x2 = x2, y2 = y2,
                         text = e.getAttribute("text") ?: "",
                         rid = (e.getAttribute("resource-id") ?: "").substringAfterLast('/'),
                         cls = (e.getAttribute("class") ?: "").substringAfterLast('.'),
-                        clickable = e.getAttribute("clickable") == "true",
+                        clickable = clickable,
                         desc = e.getAttribute("content-desc") ?: "",
+                        pkg = e.getAttribute("package") ?: "",
+                        inClickable = inClickable,
+                        enabled = e.getAttribute("enabled") == "true",
                     )
                 )
             }

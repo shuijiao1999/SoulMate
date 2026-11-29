@@ -76,10 +76,48 @@ object Llm {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    fun ask(system: String, user: String): GlmResult {
-        val c = config
-        if (c.apiKey.isBlank()) return GlmResult(false, "", "未配置 API Key")
-        if (c.baseUrl.isBlank()) return GlmResult(false, "", "未配置 Base URL")
+    /**
+     * 按「整次调用总时长」缓存的 client（2026-11-28，见 [askVision] 的 callTimeoutSec）。
+     *
+     * ★ 用 `callTimeout` 而不是只改 `readTimeout`：
+     *   readTimeout 只管「两次读到数据之间的间隔」，服务端慢吞吞地每 100 秒吐一个字节
+     *   也永远不会触发；callTimeout 是**整个 call 的总预算**，到点就掐。
+     *   连接/写入/读取三个 timeout 也一起收紧，避免「连上了但一直不发」占满预算。
+     */
+    private val visionClients = java.util.concurrent.ConcurrentHashMap<Int, OkHttpClient>()
+
+    private fun visionClientFor(timeoutSec: Int): OkHttpClient =
+        visionClients.getOrPut(timeoutSec) {
+            client.newBuilder()
+                .callTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+                .connectTimeout(minOf(20, timeoutSec).toLong(), TimeUnit.SECONDS)
+                .readTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+                .writeTimeout(timeoutSec.toLong(), TimeUnit.SECONDS)
+                .build()
+        }
+
+    /**
+     * 调模型。
+     *
+     * @param system   system prompt
+     * @param user     user prompt
+     * @param maxTokens 本次调用的 max_tokens 上限；<=0 表示用配置里的值。
+     *
+     * ★ 2026-11-28 加了这个参数：回复生成只要 2-8 字，
+     *   设备配置里 maxTokens=4096 等于「允许模型写长文」，
+     *   越宽的额度越容易滑向「解释 + 举例 + 收尾」的书面语结构。
+     *   回复类调用现在走 [com.love.soulmate.llm.Replier.REPLY_MAX_TOKENS]（150）。
+     *   **只降不升**：传进来的值不会超过配置值，避免把用户配的小额度顶上去。
+     */
+    fun ask(system: String, user: String, maxTokens: Int = -1): GlmResult {
+        val c0 = config
+        if (c0.apiKey.isBlank()) return GlmResult(false, "", "未配置 API Key")
+        if (c0.baseUrl.isBlank()) return GlmResult(false, "", "未配置 Base URL")
+        val c = if (maxTokens > 0 && maxTokens < c0.maxTokens) {
+            c0.copy(maxTokens = maxTokens)
+        } else {
+            c0
+        }
 
         val anthropic = c.baseUrl.contains("/messages") ||
                 c.baseUrl.contains("anthropic") ||
@@ -231,12 +269,37 @@ object Llm {
      *
      * 只用 OpenAI 协议 —— 实测网关的视觉模型都走这个格式，
      * Anthropic 的 image source 格式在这台网关上没验证过，不做猜测。
+     *
+     * ★ 2026-11-28 新增 [callTimeoutSec]（审查「重要-1」）：
+     *   原来所有视觉调用共用 [client]，`readTimeout` 是 180 秒，而且**没有** callTimeout。
+     *   `repeat(2)` 之间没有中断点 → 单卡最坏 2×180s = 6 分钟，一屏 6 张卡就是 36 分钟，
+     *   远超整轮 20 分钟的上限，表现是「点了立即检查后界面完全不动」。
+     *   现在调用方可以给一次调用封顶（`callTimeout` 是**整体**超时：连接+写入+读完，
+     *   比 readTimeout 更强 —— readTimeout 只管两次读之间的间隔）。
+     *
+     * @param callTimeoutSec >0 = 这次调用总共最多等这么多秒；<=0 = 用默认 client（老行为）
+     * @param mime data URL 里的 MIME 类型，**必须和 [pngBase64] 里真的是什么编码**一致。
+     *   默认 `image/jpeg`：视觉调用里绝大多数图都是 JPEG
+     *   （[com.love.soulmate.llm.FaceScore.cropToBase64] q90、
+     *   [com.love.soulmate.llm.Portrait.cropBase64] q90、`Vision.screenshotBase64` q72）。
+     *   ★ 2026-11-28（P2）：这个前缀以前**写死** `image/jpeg`，而青藤那条路传进去的
+     *     [Portrait.cropBase64] 压的是 **PNG** —— 字节是 PNG、标签是 JPEG，标错了。
+     *     现在青藤改成 JPEG q90，两边终于对上，默认值不动（现有 5 个调用方
+     *     发的都是 JPEG）。以后真有发 PNG 的调用方，显式传 `image/png` 即可，
+     *     不用再改这个函数。
      */
-    fun askVision(prompt: String, pngBase64: String, maxTokens: Int = -1): GlmResult {
+    fun askVision(
+        prompt: String,
+        pngBase64: String,
+        maxTokens: Int = -1,
+        callTimeoutSec: Int = 0,
+        mime: String = "image/jpeg",
+    ): GlmResult {
         val c = visionConfig
         if (!c.enabled) return GlmResult(false, "", "视觉未启用")
         if (c.apiKey.isBlank()) return GlmResult(false, "", "视觉未配 Key")
 
+        val http = if (callTimeoutSec > 0) visionClientFor(callTimeoutSec) else client
         val url = c.baseUrl.trimEnd('/') + "/chat/completions"
         return try {
             val content = JSONArray()
@@ -244,7 +307,7 @@ object Llm {
                 .put(
                     JSONObject().put("type", "image_url").put(
                         "image_url", JSONObject()
-                            .put("url", "data:image/jpeg;base64,$pngBase64")
+                            .put("url", "data:$mime;base64,$pngBase64")
                     )
                 )
 
@@ -266,7 +329,7 @@ object Llm {
                 .addHeader("Authorization", "Bearer ${c.apiKey}")
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
                     return GlmResult(false, "", "HTTP ${resp.code} ${raw.take(100)}")

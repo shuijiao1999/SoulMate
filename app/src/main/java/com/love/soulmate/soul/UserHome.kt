@@ -1,6 +1,7 @@
 package com.love.soulmate.soul
 
 import com.love.soulmate.core.Screen
+import com.love.soulmate.core.StopSignal
 import com.love.soulmate.core.Ui
 
 /**
@@ -303,7 +304,7 @@ object UserHome {
 
     private fun throwIfStop() {
         if (SoulBot.stopCheck?.invoke() == true) {
-            throw com.love.soulmate.engine.Orchestrator.StopSignal()
+            throw StopSignal()
         }
     }
 }
